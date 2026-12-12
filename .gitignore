@@ -2,6 +2,12 @@
 .venv/
 usb-venv/
 
+# Сборка
+build/
+dist/
+build-venv/
+MirrorPad.spec
+
 # Python
 __pycache__/
 *.pyc

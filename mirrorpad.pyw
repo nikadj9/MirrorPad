@@ -764,7 +764,10 @@ def save_settings(data: dict) -> None:
 
 
 def autostart_command() -> str:
-    """Значение для HKCU\\...\\Run: MirrorPad.cmd, а без него — pythonw + скрипт."""
+    """Значение для HKCU\\...\\Run: в exe — сам exe, иначе MirrorPad.cmd
+    или pythonw + скрипт."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
     cmd = BASE / "MirrorPad.cmd"
     if cmd.exists():
         return f'"{cmd}"'
