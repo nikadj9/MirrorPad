@@ -10,9 +10,11 @@ import ctypes.wintypes as wt
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
+import zlib
 import tkinter as tk
 import winreg
 from pathlib import Path
@@ -23,6 +25,8 @@ MUTEX_NAME = "MirrorPad.SingleInstance"
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+gdi32 = ctypes.windll.gdi32
+ole32 = ctypes.windll.ole32
 
 CREATE_NO_WINDOW = 0x08000000
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -44,7 +48,10 @@ HWND_TOPMOST = ctypes.c_void_p(-1)
 HWND_NOTOPMOST = ctypes.c_void_p(-2)
 HWND_TOP = ctypes.c_void_p(0)
 ERROR_ALREADY_EXISTS = 183
-VK_CONTROL, VK_MENU, VK_M, VK_W = 0x11, 0x12, 0x4D, 0x57
+VK_CONTROL, VK_MENU, VK_M, VK_W, VK_P = 0x11, 0x12, 0x4D, 0x57, 0x50
+PW_RENDERFULLCONTENT = 2
+COINIT_APARTMENTTHREADED = 2
+CLSCTX_ALL = 23
 USB_PORT = 8099
 ES_CONTINUOUS = 0x80000000
 ES_DISPLAY_REQUIRED = 0x00000002
@@ -86,6 +93,8 @@ DEFAULT_SETTINGS = {
     "audio": True,
     "fullscreen": True,
     "low_latency": True,
+    "monitor": 0,
+    "ducking": False,
 }
 
 # Пресеты одним кликом: режим подключения (mode) намеренно не трогаем.
@@ -125,6 +134,42 @@ user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
 user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.c_void_p]
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+user32.GetWindowRect.restype = wt.BOOL
+user32.PrintWindow.restype = wt.BOOL
+user32.PrintWindow.argtypes = [wt.HWND, ctypes.c_void_p, ctypes.c_uint]
+user32.GetWindowDC.restype = ctypes.c_void_p
+user32.GetWindowDC.argtypes = [wt.HWND]
+user32.ReleaseDC.restype = ctypes.c_int
+user32.ReleaseDC.argtypes = [wt.HWND, ctypes.c_void_p]
+user32.GetMonitorNameW.restype = wt.BOOL
+user32.GetMonitorNameW.argtypes = [wt.HANDLE, ctypes.c_wchar_p, ctypes.c_uint]
+
+gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+gdi32.CreateCompatibleBitmap.restype = ctypes.c_void_p
+gdi32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                         ctypes.c_int]
+gdi32.GetObject.restype = ctypes.c_int
+gdi32.GetObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+gdi32.SelectObject.restype = ctypes.c_void_p
+gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+gdi32.DeleteObject.restype = wt.BOOL
+gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+gdi32.DeleteDC.restype = wt.BOOL
+gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+gdi32.GetDIBits.restype = ctypes.c_int
+gdi32.GetDIBits.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
+                            ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p,
+                            ctypes.c_uint]
+
+ole32.CoInitializeEx.restype = ctypes.c_long
+ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+ole32.CoUninitialize.restype = None
+ole32.CoCreateInstance.restype = ctypes.c_long
+ole32.CoCreateInstance.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p)]
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -145,6 +190,72 @@ class PROCESSENTRY32W(ctypes.Structure):
 class MONITORINFO(ctypes.Structure):
     _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT),
                 ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+
+class MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT),
+                ("rcWork", wt.RECT), ("dwFlags", wt.DWORD),
+                ("szDevice", wt.WCHAR * 32)]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wt.DWORD),
+        ("biWidth", wt.LONG),
+        ("biHeight", wt.LONG),
+        ("biPlanes", wt.WORD),
+        ("biBitCount", wt.WORD),
+        ("biCompression", wt.DWORD),
+        ("biSizeImage", wt.DWORD),
+        ("biXPelsPerMeter", wt.LONG),
+        ("biYPelsPerMeter", wt.LONG),
+        ("biClrUsed", wt.DWORD),
+        ("biClrImportant", wt.DWORD),
+    ]
+
+
+class BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 1)]
+
+
+class _COM_VTABLE(ctypes.Structure):
+    """Достаточно первых слотов IUnknown/указательных методов COM-интерфейса."""
+
+    _fields_ = [(f"method_{index}", ctypes.c_void_p) for index in range(32)]
+
+
+MONITOR_ENUM_PROC = ctypes.WINFUNCTYPE(
+    wt.BOOL, wt.HANDLE, ctypes.c_void_p, ctypes.POINTER(wt.RECT),
+    ctypes.c_void_p)
+
+
+def _com_method(pointer: int, index: int):
+    """Вернуть указатель на слот vtable COM-объекта."""
+    if not pointer:
+        raise OSError("COM-объект не создан")
+    table = ctypes.cast(ctypes.c_void_p(pointer),
+                        ctypes.POINTER(_COM_VTABLE)).contents
+    return getattr(table, f"method_{index}")
+
+
+def _com_release(pointer: int) -> None:
+    """Освободить COM-объект через IUnknown::Release, если он ещё жив."""
+    if not pointer:
+        return
+    try:
+        release = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(
+            _com_method(pointer, 2))
+        release(pointer)
+    except Exception:
+        pass
+
+
+def _guid(text: str) -> ctypes.Array:
+    """GUID из строки в виде ctypes.Array(c_byte) для COM-вызовов."""
+    text = text.strip("{}").replace("-", "")
+    if len(text) != 32:
+        raise ValueError("некорректный GUID")
+    return (ctypes.c_byte * 16)(*bytes.fromhex(text))
 
 
 def _process_path(pid: int) -> str:
@@ -208,6 +319,134 @@ def stop_engine() -> None:
     kill(pid for pid, _ in engine_processes())
 
 
+def _save_png(path: Path, width: int, height: int, pixels: bytes) -> None:
+    """Сохранить BGRA-буфер в PNG через stdlib zlib, без внешних зависимостей."""
+    stride = width * 4
+    raw = bytearray()
+    for top in range(0, height * stride, stride):
+        row = bytearray(stride)
+        row[0::4] = pixels[top + 2:top + stride:4]
+        row[1::4] = pixels[top + 1:top + stride:4]
+        row[2::4] = pixels[top:top + stride:4]
+        row[3::4] = pixels[top + 3:top + stride:4]
+        raw.append(0)
+        raw.extend(row)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        checksum = zlib.crc32(kind + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+    path.write_bytes(png)
+
+
+def _capture_window(hwnd: int) -> tuple[int, int, bytes]:
+    """Захватить окно PrintWindow и вернуть (ширину, высоту, BGRA-пиксели)."""
+    rect = wt.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise OSError("не удалось получить размеры окна")
+    width = rect.right - rect.left
+    height = rect.bottom - rect.top
+    if width <= 0 or height <= 0:
+        raise OSError("нулевой размер окна")
+
+    screen_dc = user32.GetWindowDC(hwnd)
+    if not screen_dc:
+        raise OSError("не удалось получить DC окна")
+    try:
+        memory_dc = gdi32.CreateCompatibleDC(screen_dc)
+        if not memory_dc:
+            raise OSError("не удалось создать memory DC")
+        bitmap = None
+        try:
+            bitmap = gdi32.CreateCompatibleBitmap(screen_dc, width, height)
+            if not bitmap:
+                raise OSError("не удалось создать bitmap")
+            old_bitmap = gdi32.SelectObject(memory_dc, bitmap)
+            if not old_bitmap:
+                raise OSError("не удалось выбрать bitmap в DC")
+            try:
+                if not user32.PrintWindow(hwnd, memory_dc, PW_RENDERFULLCONTENT):
+                    raise OSError("PrintWindow не вернул изображение")
+            finally:
+                gdi32.SelectObject(memory_dc, old_bitmap)
+
+            info = BITMAPINFOHEADER()
+            info.biSize = ctypes.sizeof(info)
+            if not gdi32.GetObject(bitmap, ctypes.sizeof(info),
+                                   ctypes.byref(info)):
+                raise OSError("не удалось получить размеры bitmap")
+            width, height = info.biWidth, info.biHeight
+            if width <= 0 or height <= 0:
+                raise OSError("bitmap имеет нулевой размер")
+
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = width
+            bmi.bmiHeader.biHeight = -height
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0
+            bmi.bmiHeader.biSizeImage = width * height * 4
+            pixels = (ctypes.c_ubyte * (width * height * 4))()
+            lines = gdi32.GetDIBits(memory_dc, bitmap, 0, height, pixels,
+                                    ctypes.byref(bmi), 0)
+            if lines <= 0:
+                raise OSError("не удалось прочитать пиксели bitmap")
+            return width, height, bytes(pixels)
+        finally:
+            if bitmap:
+                gdi32.DeleteObject(bitmap)
+            gdi32.DeleteDC(memory_dc)
+    finally:
+        user32.ReleaseDC(hwnd, screen_dc)
+
+
+def _create_audio_endpoint_volume() -> int:
+    """Создать IAudioEndpointVolume для default render device через ctypes COM."""
+    result = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    if result != 0:
+        raise OSError(f"CoInitializeEx вернул 0x{result & 0xFFFFFFFF:08X}")
+
+    enumerator = ctypes.c_void_p()
+    device = ctypes.c_void_p()
+    endpoint = ctypes.c_void_p()
+    try:
+        clsid = _guid("BCDE0395-E52F-467C-8E3D-C4579291692E")
+        iid_enum = _guid("A95664D2-9614-4F35-A746-DE8DB63617E6")
+        result = ole32.CoCreateInstance(
+            ctypes.byref(clsid), None, CLSCTX_ALL, ctypes.byref(iid_enum),
+            ctypes.byref(enumerator))
+        if result != 0:
+            raise OSError(f"CoCreateInstance вернул 0x{result & 0xFFFFFFFF:08X}")
+
+        get_default = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p))(_com_method(enumerator.value, 4))
+        result = get_default(enumerator.value, 0, 0, ctypes.byref(device))
+        if result != 0:
+            raise OSError(f"нет default render device: 0x{result & 0xFFFFFFFF:08X}")
+
+        activate = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                _com_method(device.value, 3))
+        iid_volume = _guid("5CDF2C82-841E-4546-9722-0CF74078229A")
+        result = activate(device.value, ctypes.byref(iid_volume), CLSCTX_ALL,
+                          None, ctypes.byref(endpoint))
+        if result != 0:
+            raise OSError(f"Activate вернул 0x{result & 0xFFFFFFFF:08X}")
+        return endpoint.value
+    except Exception:
+        _com_release(endpoint.value)
+        _com_release(device.value)
+        _com_release(enumerator.value)
+        ole32.CoUninitialize()
+        raise
+
+
 def visible_windows() -> list[tuple[int, int, str]]:
     result = []
 
@@ -235,7 +474,33 @@ def find_video_window() -> int | None:
     return None
 
 
-def set_fullscreen(hwnd: int, on: bool) -> None:
+def _monitor_rects() -> list[tuple[wt.RECT, str]]:
+    """Список (RECT монитора, имя устройства) через EnumDisplayMonitors."""
+    monitors: list[tuple[wt.RECT, str]] = []
+
+    @MONITOR_ENUM_PROC
+    def callback(monitor, _dc, _rect, _data):
+        info = MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(info)
+        if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            monitors.append((info.rcMonitor, info.szDevice))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, callback, None)
+    return monitors
+
+
+def monitor_list() -> list[tuple[int, str]]:
+    """Номера и подписи мониторов для выпадающего списка панели."""
+    result = []
+    for index, (rect, _device) in enumerate(_monitor_rects(), start=1):
+        width = rect.right - rect.left
+        height = rect.bottom - rect.top
+        result.append((index, f"Монитор {index} — {width}x{height}"))
+    return result
+
+
+def set_fullscreen(hwnd: int, on: bool, monitor_index: int = 0) -> None:
     """on: рамка без заголовка на весь монитор; off: обычное окно по центру."""
     style = user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
     if on:
@@ -253,6 +518,10 @@ def set_fullscreen(hwnd: int, on: bool) -> None:
     else:
         screen = area = wt.RECT(0, 0, user32.GetSystemMetrics(0),
                                 user32.GetSystemMetrics(1))
+    if on and monitor_index > 0:
+        monitors = _monitor_rects()
+        if 0 < monitor_index <= len(monitors):
+            screen = monitors[monitor_index - 1][0]
 
     if on:
         user32.SetWindowPos(hwnd, HWND_TOPMOST, screen.left, screen.top,
@@ -404,6 +673,14 @@ class MirrorPad:
         self._log_window: tk.Toplevel | None = None
         self._engine_seen_alive = False
         self._engine_dead_logged = False
+        self.frozen = False
+        self._freeze_window: tk.Toplevel | None = None
+        self._freeze_rect: tuple[int, int, int, int] | None = None
+        self._duck_active = False
+        self._duck_com_initialized = False
+        self._duck_original_volume: float | None = None
+        self._duck_endpoint = 0
+        self._duck_error_logged = False
 
         root.title(APP_TITLE)
         root.resizable(False, False)
@@ -439,7 +716,8 @@ class MirrorPad:
                 "1. На iPad: Пункт управления → «Повтор экрана».\n"
                 f"2. Выберите «{socket.gethostname()}».\n"
                 "iPad и ПК должны быть в одной сети.\n"
-                "Ctrl+Alt+M — панель, Ctrl+Alt+W — окно/полный экран."
+                "Ctrl+Alt+M — панель, Ctrl+Alt+W — окно/полный экран,\n"
+                "Ctrl+Alt+P — заморозить / продолжить трансляцию."
             ),
         )
         self.hint.pack(fill="x", padx=18, pady=(6, 0))
@@ -485,14 +763,22 @@ class MirrorPad:
         self.cb_mode.grid(row=2, column=1, sticky="w", pady=2)
         self.cb_mode.bind("<<ComboboxSelected>>", lambda _e: self._update_note())
 
+        label(3, "Монитор")
+        self.monitor_options = ["Авто — ближайший"] + [
+            text for _, text in monitor_list()]
+        self.cb_monitor = ttk.Combobox(grid, state="readonly", width=30,
+                                       values=self.monitor_options)
+        self.cb_monitor.grid(row=3, column=1, sticky="w", pady=2)
+
         self.var_h265 = tk.BooleanVar()
         self.var_audio = tk.BooleanVar()
         self.var_full = tk.BooleanVar()
         self.var_lowlat = tk.BooleanVar()
+        self.var_ducking = tk.BooleanVar()
         self.var_h265.trace_add("write", lambda *_: self._update_note())
         self.var_full.trace_add("write", lambda *_: self._update_note())
         checks = tk.Frame(grid, bg="#f3f4f6")
-        checks.grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        checks.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
         ttk.Checkbutton(checks, text="H.265 (лучше картинка при том же битрейте)",
                         variable=self.var_h265).grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(checks, text="Звук iPad", variable=self.var_audio
@@ -502,6 +788,11 @@ class MirrorPad:
         ttk.Checkbutton(checks, text="Низкая задержка (без синхронизации A/V)",
                         variable=self.var_lowlat
                         ).grid(row=1, column=1, sticky="w", padx=(14, 0), pady=(2, 0))
+        ttk.Checkbutton(checks,
+                        text="Приглушать системный звук при трансляции",
+                        variable=self.var_ducking).grid(row=2, column=0,
+                                                        columnspan=2,
+                                                        sticky="w", pady=(2, 0))
 
         self.note = tk.Label(box, text="", bg="#f3f4f6", fg="#b45309",
                              font=("Segoe UI", 8), justify="left", wraplength=400)
@@ -512,10 +803,18 @@ class MirrorPad:
         self.btn_show = ttk.Button(buttons, text="Показать окно",
                                    command=self.show_video, state="disabled")
         self.btn_show.pack(side="left")
+        self.btn_screenshot = ttk.Button(buttons, text="Снимок",
+                                         command=self._screenshot,
+                                         state="disabled")
+        self.btn_screenshot.pack(side="left", padx=(8, 0))
         self.btn_window = ttk.Button(buttons, text="Режим окна",
                                      command=self.toggle_window_mode,
                                      state="disabled")
         self.btn_window.pack(side="left", padx=(8, 0))
+        self.btn_freeze = ttk.Button(buttons, text="Заморозить",
+                                     command=self._toggle_freeze,
+                                     state="disabled")
+        self.btn_freeze.pack(side="left", padx=(8, 0))
         self.btn_apply = ttk.Button(buttons, text="Применить",
                                     command=self.apply_settings)
         self.btn_apply.pack(side="left", padx=8)
@@ -533,10 +832,13 @@ class MirrorPad:
         self.cb_res.current(max(0, min(s["resolution"], len(RESOLUTIONS) - 1)))
         self.cb_fps.set(str(s["fps"]) if str(s["fps"]) in FPS_CHOICES else "60")
         self.cb_mode.current(1 if s["mode"] == "usb" else 0)
+        self.cb_monitor.current(max(0, min(int(s["monitor"]),
+                                           len(self.monitor_options) - 1)))
         self.var_h265.set(bool(s["h265"]))
         self.var_audio.set(bool(s["audio"]))
         self.var_full.set(bool(s["fullscreen"]))
         self.var_lowlat.set(bool(s["low_latency"]))
+        self.var_ducking.set(bool(s["ducking"]))
         self._sync_window_button()
         self._update_note()
 
@@ -549,6 +851,8 @@ class MirrorPad:
             "audio": self.var_audio.get(),
             "fullscreen": self.var_full.get(),
             "low_latency": self.var_lowlat.get(),
+            "monitor": self.cb_monitor.current(),
+            "ducking": self.var_ducking.get(),
         }
 
     def _update_note(self) -> None:
@@ -581,6 +885,165 @@ class MirrorPad:
             self._set_status("автозапуск включён", "#16a34a")
         else:
             self._set_status("автозапуск выключен", "#f59e0b")
+
+    # ---------- скриншот и заморозка ----------
+
+    def _screenshot(self) -> None:
+        if (self.video_hwnd is None
+                or not user32.IsWindow(self.video_hwnd)):
+            self._set_status("снимок недоступен — нет трансляции", "#f59e0b")
+            return
+        try:
+            width, height, pixels = _capture_window(self.video_hwnd)
+            directory = BASE / "screenshots"
+            directory.mkdir(parents=True, exist_ok=True)
+            name = f"ipad-{time.strftime('%Y%m%d-%H%M%S')}.png"
+            _save_png(directory / name, width, height, pixels)
+        except (OSError, ValueError) as exc:
+            self._set_status(f"снимок не сохранён: {exc}", "#dc2626")
+            return
+        self._set_status(f"снимок сохранён: {name}", "#16a34a")
+        self._log_event(f"Скриншот сохранён: {name}")
+
+    def _toggle_freeze(self) -> None:
+        if self.frozen:
+            self._unfreeze()
+            return
+        if (self.video_hwnd is None
+                or not user32.IsWindow(self.video_hwnd)):
+            self._set_status("заморозка недоступна — нет трансляции",
+                             "#f59e0b")
+            return
+        rect = wt.RECT()
+        if not user32.GetWindowRect(self.video_hwnd, ctypes.byref(rect)):
+            self._set_status("не удалось получить размеры окна", "#dc2626")
+            return
+        try:
+            window = tk.Toplevel(self.root)
+            self._freeze_window = window
+            window.overrideredirect(True)
+            window.attributes("-topmost", True)
+            window.configure(bg="black")
+            window.geometry(f"{rect.right - rect.left}x{rect.bottom - rect.top}"
+                            f"+{rect.left}+{rect.top}")
+            label = tk.Label(window, text="Экран на паузе — Ctrl+Alt+P или клик — продолжить",
+                             bg="black", fg="white", font=("Segoe UI", 14))
+            label.place(relx=0.5, rely=0.5, anchor="center")
+            window.bind("<Button-1>", lambda _event: self._unfreeze())
+            label.bind("<Button-1>", lambda _event: self._unfreeze())
+            self._freeze_rect = (rect.left, rect.top, rect.right - rect.left,
+                                 rect.bottom - rect.top)
+            self.frozen = True
+            self.btn_freeze.configure(text="Продолжить")
+            self._log_event("Заморозка вкл")
+        except tk.TclError as exc:
+            self._freeze_window = None
+            self._freeze_rect = None
+            self._set_status(f"заморозка не включена: {exc}", "#dc2626")
+
+    def _unfreeze(self) -> None:
+        window = self._freeze_window
+        self._freeze_window = None
+        self._freeze_rect = None
+        self.frozen = False
+        self.btn_freeze.configure(text="Заморозить")
+        if window is not None and window.winfo_exists():
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+            self._log_event("Заморозка выкл")
+
+    def _update_frozen_window(self) -> None:
+        if not self.frozen or self._freeze_window is None:
+            return
+        if (self.video_hwnd is None
+                or not user32.IsWindow(self.video_hwnd)):
+            self._unfreeze()
+            return
+        rect = wt.RECT()
+        if not user32.GetWindowRect(self.video_hwnd, ctypes.byref(rect)):
+            self._unfreeze()
+            return
+        bounds = (rect.left, rect.top, rect.right - rect.left,
+                  rect.bottom - rect.top)
+        if bounds == self._freeze_rect:
+            return
+        hwnd = user32.GetAncestor(self._freeze_window.winfo_id(), GA_ROOT)
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, rect.left, rect.top,
+                            rect.right - rect.left, rect.bottom - rect.top,
+                            SWP_SHOWWINDOW)
+        self._freeze_rect = bounds
+
+    # ---------- ducking звука ----------
+
+    def _duck_error(self, text: str) -> None:
+        if not self._duck_error_logged:
+            self._log_event(f"Ducking недоступен: {text}")
+            self._duck_error_logged = True
+
+    def _duck_on(self) -> None:
+        if self._duck_active or self.settings["mode"] != "airplay":
+            return
+        com_initialized = False
+        try:
+            endpoint = _create_audio_endpoint_volume()
+            com_initialized = True
+            self._duck_endpoint = endpoint
+            get_volume = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_float))(_com_method(endpoint, 9))
+            volume = ctypes.c_float()
+            result = get_volume(endpoint, ctypes.byref(volume))
+            if result != 0:
+                raise OSError(f"чтение громкости: 0x{result & 0xFFFFFFFF:08X}")
+            original = float(volume.value)
+            if not 0.0 <= original <= 1.0:
+                raise OSError("некорректная громкость устройства")
+            set_volume = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_float)(
+                    _com_method(endpoint, 7))
+            result = set_volume(endpoint, ctypes.c_float(original * 0.2))
+            if result != 0:
+                raise OSError(f"установка громкости: 0x{result & 0xFFFFFFFF:08X}")
+            self._duck_original_volume = original
+            self._duck_com_initialized = com_initialized
+            self._duck_active = True
+            self._duck_error_logged = False
+        except (OSError, ValueError) as exc:
+            _com_release(self._duck_endpoint)
+            self._duck_endpoint = 0
+            if com_initialized:
+                ole32.CoUninitialize()
+            self._duck_com_initialized = False
+            self._duck_original_volume = None
+            self._duck_error(str(exc))
+
+    def _duck_off(self) -> None:
+        if not self._duck_active:
+            self._duck_original_volume = None
+            return
+        self._duck_active = False
+        try:
+            if (self._duck_endpoint
+                    and self._duck_original_volume is not None):
+                set_volume = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.c_float)(
+                        _com_method(self._duck_endpoint, 7))
+                result = set_volume(self._duck_endpoint,
+                                    ctypes.c_float(self._duck_original_volume))
+                if result != 0:
+                    raise OSError(
+                        f"восстановление громкости: 0x{result & 0xFFFFFFFF:08X}")
+        except (OSError, ValueError) as exc:
+            self._duck_error(str(exc))
+        finally:
+            _com_release(self._duck_endpoint)
+            self._duck_endpoint = 0
+            if self._duck_com_initialized:
+                ole32.CoUninitialize()
+            self._duck_com_initialized = False
+            self._duck_original_volume = None
 
     # ---------- журнал событий ----------
 
@@ -689,6 +1152,8 @@ class MirrorPad:
                 "USB-поток завершился. Подробности в usb-mode.log.")
 
     def _stop_all(self) -> None:
+        self._unfreeze()
+        self._duck_off()
         stop_engine()
         if self.usb_proc and self.usb_proc.poll() is None:
             kill([self.usb_proc.pid] + [p for p, _ in processes_from(USB_PYTHON.parent.parent)])
@@ -714,16 +1179,32 @@ class MirrorPad:
             return
         if new == old:
             return
-        stream_keys = set(new) - {"fullscreen"}
+        stream_keys = set(new) - {"fullscreen", "monitor", "ducking"}
         if any(new[k] != old[k] for k in stream_keys):
             self._restart()
-        elif new["fullscreen"] != old["fullscreen"] and self.video_hwnd \
-                and user32.IsWindow(self.video_hwnd):
-            set_fullscreen(self.video_hwnd, new["fullscreen"])
-            user32.SetForegroundWindow(self.video_hwnd)
-            self.display_done = True
-            if not self.panel_hidden:
-                self._hide_panel()
+        else:
+            if ((new["fullscreen"] != old["fullscreen"]
+                 or new["monitor"] != old["monitor"])
+                    and self.video_hwnd and user32.IsWindow(self.video_hwnd)):
+                self._apply_fullscreen_live(new)
+            if (new["ducking"] != old["ducking"] and self.display_done
+                    and self.video_hwnd and user32.IsWindow(self.video_hwnd)):
+                if new["ducking"]:
+                    self._duck_on()
+                else:
+                    self._duck_off()
+
+    def _apply_fullscreen_live(self, settings: dict) -> None:
+        """Применить fullscreen/monitor к уже показанному окну без рестарта."""
+        if (self.video_hwnd is None
+                or not user32.IsWindow(self.video_hwnd)):
+            return
+        set_fullscreen(self.video_hwnd, settings["fullscreen"],
+                       settings["monitor"])
+        user32.SetForegroundWindow(self.video_hwnd)
+        self.display_done = True
+        if not self.panel_hidden:
+            self._hide_panel()
 
     def _restart(self) -> None:
         self._restarting = True
@@ -735,6 +1216,8 @@ class MirrorPad:
         self._engine_dead_logged = False
         self._restore_panel()
         self.btn_show.configure(state="disabled")
+        self.btn_screenshot.configure(state="disabled")
+        self.btn_freeze.configure(state="disabled")
         self._set_status("перезапуск…", "#f59e0b")
         self._stop_all()
         self.root.after(900, self._start)
@@ -750,9 +1233,19 @@ class MirrorPad:
         self.settings = new
         self._sync_widgets()
         save_settings(new)
-        stream_keys = set(new) - {"fullscreen"}
+        if self.engine_failures >= RESPAWN_MAX_ATTEMPTS:
+            self.engine_failures = 0
+            self.respawn_at = 0.0
+            self._restart()
+            return
+        stream_keys = set(new) - {"fullscreen", "monitor", "ducking"}
         if any(new[k] != old[k] for k in stream_keys):
             self._restart()
+        elif ((new["fullscreen"] != old["fullscreen"]
+               or new["monitor"] != old["monitor"])
+              and self.video_hwnd and user32.IsWindow(self.video_hwnd)):
+            self._apply_fullscreen_live(new)
+            self._set_status(f"пресет: {name}", "#16a34a")
         else:
             self._set_status(f"пресет: {name}", "#16a34a")
 
@@ -792,7 +1285,8 @@ class MirrorPad:
             self._open_usb_view()
             return
         if self.video_hwnd and user32.IsWindow(self.video_hwnd):
-            set_fullscreen(self.video_hwnd, self.settings["fullscreen"])
+            set_fullscreen(self.video_hwnd, self.settings["fullscreen"],
+                           self.settings["monitor"])
             user32.SetForegroundWindow(self.video_hwnd)
             self.display_done = True
 
@@ -806,7 +1300,8 @@ class MirrorPad:
         self.var_full.set(self.settings["fullscreen"])
         save_settings(self.settings)
         if self.video_hwnd and user32.IsWindow(self.video_hwnd):
-            set_fullscreen(self.video_hwnd, self.settings["fullscreen"])
+            set_fullscreen(self.video_hwnd, self.settings["fullscreen"],
+                           self.settings["monitor"])
             user32.SetForegroundWindow(self.video_hwnd)
         self.display_done = True
         if not self.panel_hidden:
@@ -849,7 +1344,8 @@ class MirrorPad:
             self._raise_panel()
         else:
             if self.video_hwnd and user32.IsWindow(self.video_hwnd):
-                set_fullscreen(self.video_hwnd, self.settings["fullscreen"])
+                set_fullscreen(self.video_hwnd, self.settings["fullscreen"],
+                           self.settings["monitor"])
                 user32.SetForegroundWindow(self.video_hwnd)
             self._hide_panel()
 
@@ -892,7 +1388,9 @@ class MirrorPad:
         try:
             if self._hotkey_pressed(VK_M):
                 self._toggle_panel()
-            elif self._hotkey_pressed(VK_W):
+            elif self._hotkey_pressed(VK_P):
+                self._toggle_freeze()
+            elif self._hotkey_pressed(VK_W) and not self.frozen:
                 self.toggle_window_mode()
             self.poll_tick = getattr(self, "poll_tick", 0) + 1
             if self.poll_tick % 6 == 0:
@@ -931,7 +1429,11 @@ class MirrorPad:
             self._engine_seen_alive = False
             self.video_hwnd = None
             self.display_done = False
+            self._unfreeze()
+            self._duck_off()
             self.btn_show.configure(state="disabled")
+            self.btn_screenshot.configure(state="disabled")
+            self.btn_freeze.configure(state="disabled")
             self._restore_panel()
             self._set_sleep_allowed(False)
             self._respawn_engine()
@@ -952,24 +1454,35 @@ class MirrorPad:
             self._set_sleep_allowed(True)
             self._set_status("iPad подключён — идёт трансляция", "#16a34a")
             self.btn_show.configure(state="normal")
+            self.btn_screenshot.configure(state="normal")
             self.btn_window.configure(state="normal")
+            self.btn_freeze.configure(state="normal")
             if not self.display_done:
                 self.display_done = True
                 self._log_event("iPad подключён — идёт трансляция")
-                set_fullscreen(hwnd, self.settings["fullscreen"])
+                if self.settings["ducking"]:
+                    self._duck_on()
+                set_fullscreen(hwnd, self.settings["fullscreen"],
+                               self.settings["monitor"])
                 user32.SetForegroundWindow(hwnd)
                 # Тост показываем до iconify: минимизация панели не должна
                 # уводить с экрана owned-окно уведомления.
                 self._show_toast("iPad подключён — идёт трансляция")
                 if self.settings["fullscreen"]:
                     self._hide_panel()
+            else:
+                self._update_frozen_window()
         else:
             if prev_hwnd:
                 self._log_event("iPad отключён")
             self._set_sleep_allowed(False)
             self.display_done = False
+            self._unfreeze()
+            self._duck_off()
             self.btn_show.configure(state="disabled")
+            self.btn_screenshot.configure(state="disabled")
             self.btn_window.configure(state="disabled")
+            self.btn_freeze.configure(state="disabled")
             self._restore_panel()
             self._set_status("ожидание iPad…", "#f59e0b")
 
@@ -977,6 +1490,8 @@ class MirrorPad:
         if self.usb_proc is None or self.usb_proc.poll() is not None:
             self._set_sleep_allowed(False)
             self.btn_show.configure(state="disabled")
+            self.btn_screenshot.configure(state="disabled")
+            self.btn_freeze.configure(state="disabled")
             self._set_status("USB-поток завершился", "#dc2626")
             if self.usb_proc is not None:
                 self._log_event("USB-поток завершился")
@@ -985,6 +1500,8 @@ class MirrorPad:
             return
         self._set_sleep_allowed(True)
         self.btn_show.configure(state="normal")
+        self.btn_screenshot.configure(state="disabled")
+        self.btn_freeze.configure(state="disabled")
         if self.usb_browser is None or self.usb_browser.poll() is not None:
             self._set_status("USB-поток готов — нажмите «Показать окно»", "#f59e0b")
         else:
@@ -993,6 +1510,8 @@ class MirrorPad:
     def quit(self) -> None:
         self._log_event("Выход")
         try:
+            self._unfreeze()
+            self._duck_off()
             self._stop_all()
         finally:
             self.root.destroy()
