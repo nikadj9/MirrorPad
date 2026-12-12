@@ -12,6 +12,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -44,6 +45,12 @@ HWND_TOP = ctypes.c_void_p(0)
 ERROR_ALREADY_EXISTS = 183
 VK_CONTROL, VK_MENU, VK_M, VK_W = 0x11, 0x12, 0x4D, 0x57
 USB_PORT = 8099
+ES_CONTINUOUS = 0x80000000
+ES_DISPLAY_REQUIRED = 0x00000002
+ES_SYSTEM_REQUIRED = 0x00000001
+RESPAWN_DELAY = 3.0
+RESPAWN_BACKOFF_CAP = 30.0
+RESPAWN_MAX_ATTEMPTS = 5
 
 
 def base_dir() -> Path:
@@ -84,6 +91,8 @@ kernel32.QueryFullProcessImageNameW.argtypes = [
     wt.HANDLE, wt.DWORD, ctypes.c_wchar_p, ctypes.POINTER(wt.DWORD)]
 kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.SetThreadExecutionState.restype = wt.DWORD
+kernel32.SetThreadExecutionState.argtypes = [ctypes.c_uint]
 user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 user32.IsWindow.argtypes = [wt.HWND]
 user32.SetForegroundWindow.argtypes = [wt.HWND]
@@ -337,6 +346,9 @@ class MirrorPad:
         self.usb_proc: subprocess.Popen | None = None
         self.usb_browser: subprocess.Popen | None = None
         self.usb_log = BASE / "usb-mode.log"
+        self.engine_failures = 0
+        self.respawn_at = 0.0
+        self._toast: tk.Toplevel | None = None
 
         root.title(APP_TITLE)
         root.resizable(False, False)
@@ -558,6 +570,7 @@ class MirrorPad:
             self.usb_browser.terminate()
         self.usb_proc = None
         self.usb_browser = None
+        self._set_sleep_allowed(False)
 
     def apply_settings(self) -> None:
         new = self._collect_widgets()
@@ -582,11 +595,33 @@ class MirrorPad:
     def _restart(self) -> None:
         self.video_hwnd = None
         self.display_done = False
+        self.engine_failures = 0
+        self.respawn_at = 0.0
         self._restore_panel()
         self.btn_show.configure(state="disabled")
         self._set_status("перезапуск…", "#f59e0b")
         self._stop_all()
         self.root.after(900, self._start)
+
+    def _respawn_engine(self) -> None:
+        """Авто-перезапуск приёмника с задержкой и backoff (только airplay)."""
+        now = time.monotonic()
+        if self.engine_failures >= RESPAWN_MAX_ATTEMPTS:
+            self._set_status("приёмник не восстанавливается — нажмите «Применить»",
+                             "#dc2626")
+            return
+        if not ENGINE_EXE.exists():
+            self._set_status("приёмник не найден", "#dc2626")
+            return
+        if now < self.respawn_at:
+            self._set_status("приёмник упал — перезапуск…", "#f59e0b")
+            return
+        self.engine_failures += 1
+        delay = min(RESPAWN_DELAY * 2 ** (self.engine_failures - 1),
+                    RESPAWN_BACKOFF_CAP)
+        self.respawn_at = now + delay
+        self._set_status("приёмник упал — перезапуск…", "#f59e0b")
+        self._start_airplay()
 
     def restart_receiver(self) -> None:
         self._restart()
@@ -659,6 +694,39 @@ class MirrorPad:
                 user32.SetForegroundWindow(self.video_hwnd)
             self._hide_panel()
 
+    # ---------- энергосбережение и уведомления ----------
+
+    def _set_sleep_allowed(self, allow: bool) -> None:
+        """Запрет/разрешение сна Windows; идемпотентно (ES_CONTINUOUS)."""
+        flags = (ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+                 if allow else ES_CONTINUOUS)
+        kernel32.SetThreadExecutionState(flags)
+
+    def _show_toast(self, text: str) -> None:
+        """Всплывающее уведомление в правом нижнем углу, исчезает через 4 с."""
+        self._dismiss_toast()
+        toast = tk.Toplevel(self.root)
+        self._toast = toast
+        toast.overrideredirect(True)
+        toast.attributes("-topmost", True)
+        toast.attributes("-alpha", 0.95)
+        frame = tk.Frame(toast, bg="#111827", padx=16, pady=10)
+        frame.pack()
+        tk.Label(frame, text=text, bg="#111827", fg="#f9fafb",
+                 font=("Segoe UI", 10)).pack()
+        toast.update_idletasks()
+        x = self.root.winfo_screenwidth() - toast.winfo_reqwidth() - 16
+        y = self.root.winfo_screenheight() - toast.winfo_reqheight() - 16
+        toast.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        toast.bind("<Button-1>", lambda _e: self._dismiss_toast(toast))
+        toast.after(4000, lambda: self._dismiss_toast(toast))
+
+    def _dismiss_toast(self, toast: tk.Toplevel | None = None) -> None:
+        target = toast if toast is not None else self._toast
+        if target is not None and self._toast is target:
+            self._toast = None
+            target.destroy()
+
     # ---------- цикл ----------
 
     def _poll(self) -> None:
@@ -697,12 +765,16 @@ class MirrorPad:
             self.display_done = False
             self.btn_show.configure(state="disabled")
             self._restore_panel()
-            self._set_status("приёмник остановлен — нажмите «Применить»", "#dc2626")
+            self._set_sleep_allowed(False)
+            self._respawn_engine()
             return
 
+        self.engine_failures = 0
+        self.respawn_at = 0.0
         hwnd = find_video_window()
         self.video_hwnd = hwnd
         if hwnd:
+            self._set_sleep_allowed(True)
             self._set_status("iPad подключён — идёт трансляция", "#16a34a")
             self.btn_show.configure(state="normal")
             self.btn_window.configure(state="normal")
@@ -712,7 +784,9 @@ class MirrorPad:
                 user32.SetForegroundWindow(hwnd)
                 if self.settings["fullscreen"]:
                     self._hide_panel()
+                self._show_toast("iPad подключён — идёт трансляция")
         else:
+            self._set_sleep_allowed(False)
             self.display_done = False
             self.btn_show.configure(state="disabled")
             self.btn_window.configure(state="disabled")
@@ -721,12 +795,14 @@ class MirrorPad:
 
     def _update_usb(self) -> None:
         if self.usb_proc is None or self.usb_proc.poll() is not None:
+            self._set_sleep_allowed(False)
             self.btn_show.configure(state="disabled")
             self._set_status("USB-поток завершился", "#dc2626")
             if self.usb_proc is not None:
                 self.note.configure(text=self._usb_error())
                 self.usb_proc = None
             return
+        self._set_sleep_allowed(True)
         self.btn_show.configure(state="normal")
         if self.usb_browser is None or self.usb_browser.poll() is not None:
             self._set_status("USB-поток готов — нажмите «Показать окно»", "#f59e0b")
