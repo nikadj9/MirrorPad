@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import time
+import uuid
 import zlib
 import tkinter as tk
 import winreg
@@ -142,16 +143,14 @@ user32.GetWindowDC.restype = ctypes.c_void_p
 user32.GetWindowDC.argtypes = [wt.HWND]
 user32.ReleaseDC.restype = ctypes.c_int
 user32.ReleaseDC.argtypes = [wt.HWND, ctypes.c_void_p]
-user32.GetMonitorNameW.restype = wt.BOOL
-user32.GetMonitorNameW.argtypes = [wt.HANDLE, ctypes.c_wchar_p, ctypes.c_uint]
 
 gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
 gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
 gdi32.CreateCompatibleBitmap.restype = ctypes.c_void_p
 gdi32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int,
                                          ctypes.c_int]
-gdi32.GetObject.restype = ctypes.c_int
-gdi32.GetObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+gdi32.GetObjectW.restype = ctypes.c_int
+gdi32.GetObjectW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
 gdi32.SelectObject.restype = ctypes.c_void_p
 gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 gdi32.DeleteObject.restype = wt.BOOL
@@ -251,11 +250,12 @@ def _com_release(pointer: int) -> None:
 
 
 def _guid(text: str) -> ctypes.Array:
-    """GUID из строки в виде ctypes.Array(c_byte) для COM-вызовов."""
-    text = text.strip("{}").replace("-", "")
-    if len(text) != 32:
-        raise ValueError("некорректный GUID")
-    return (ctypes.c_byte * 16)(*bytes.fromhex(text))
+    """GUID из строки в виде ctypes.Array(c_byte) для COM-вызовов.
+
+    Сериализация через uuid.UUID.bytes_le даёт mixed-endian layout,
+    который ожидает COM (Data1/Data2/Data3 little-endian, Data4 как есть).
+    """
+    return (ctypes.c_byte * 16)(*uuid.UUID(text).bytes_le)
 
 
 def _process_path(pid: int) -> str:
@@ -375,8 +375,8 @@ def _capture_window(hwnd: int) -> tuple[int, int, bytes]:
 
             info = BITMAPINFOHEADER()
             info.biSize = ctypes.sizeof(info)
-            if not gdi32.GetObject(bitmap, ctypes.sizeof(info),
-                                   ctypes.byref(info)):
+            if not gdi32.GetObjectW(bitmap, ctypes.sizeof(info),
+                                    ctypes.byref(info)):
                 raise OSError("не удалось получить размеры bitmap")
             width, height = info.biWidth, info.biHeight
             if width <= 0 or height <= 0:
@@ -1001,9 +1001,10 @@ class MirrorPad:
             if not 0.0 <= original <= 1.0:
                 raise OSError("некорректная громкость устройства")
             set_volume = ctypes.WINFUNCTYPE(
-                ctypes.c_long, ctypes.c_void_p, ctypes.c_float)(
-                    _com_method(endpoint, 7))
-            result = set_volume(endpoint, ctypes.c_float(original * 0.2))
+                ctypes.c_long, ctypes.c_void_p, ctypes.c_float,
+                ctypes.c_void_p)(_com_method(endpoint, 7))
+            result = set_volume(endpoint, ctypes.c_float(original * 0.2),
+                                None)
             if result != 0:
                 raise OSError(f"установка громкости: 0x{result & 0xFFFFFFFF:08X}")
             self._duck_original_volume = original
@@ -1028,10 +1029,11 @@ class MirrorPad:
             if (self._duck_endpoint
                     and self._duck_original_volume is not None):
                 set_volume = ctypes.WINFUNCTYPE(
-                    ctypes.c_long, ctypes.c_void_p, ctypes.c_float)(
-                        _com_method(self._duck_endpoint, 7))
+                    ctypes.c_long, ctypes.c_void_p, ctypes.c_float,
+                    ctypes.c_void_p)(_com_method(self._duck_endpoint, 7))
                 result = set_volume(self._duck_endpoint,
-                                    ctypes.c_float(self._duck_original_volume))
+                                    ctypes.c_float(self._duck_original_volume),
+                                    None)
                 if result != 0:
                     raise OSError(
                         f"восстановление громкости: 0x{result & 0xFFFFFFFF:08X}")
