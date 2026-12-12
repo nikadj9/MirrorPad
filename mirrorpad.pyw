@@ -348,6 +348,7 @@ class MirrorPad:
         self.usb_log = BASE / "usb-mode.log"
         self.engine_failures = 0
         self.respawn_at = 0.0
+        self._restarting: bool = False
         self._toast: tk.Toplevel | None = None
 
         root.title(APP_TITLE)
@@ -506,6 +507,7 @@ class MirrorPad:
             self._start_usb()
         else:
             self._start_airplay()
+        self._restarting = False
 
     def _start_airplay(self) -> None:
         if not ENGINE_EXE.exists():
@@ -579,6 +581,13 @@ class MirrorPad:
         save_settings(new)
         self._update_note()
         self._sync_window_button()
+        if self.engine_failures >= RESPAWN_MAX_ATTEMPTS:
+            # «Применить» всегда оживляет приёмник после 5 неудачных попыток,
+            # даже если настройки не менялись.
+            self.engine_failures = 0
+            self.respawn_at = 0.0
+            self._restart()
+            return
         if new == old:
             return
         stream_keys = set(new) - {"fullscreen"}
@@ -593,6 +602,7 @@ class MirrorPad:
                 self._hide_panel()
 
     def _restart(self) -> None:
+        self._restarting = True
         self.video_hwnd = None
         self.display_done = False
         self.engine_failures = 0
@@ -620,8 +630,12 @@ class MirrorPad:
         delay = min(RESPAWN_DELAY * 2 ** (self.engine_failures - 1),
                     RESPAWN_BACKOFF_CAP)
         self.respawn_at = now + delay
-        self._set_status("приёмник упал — перезапуск…", "#f59e0b")
+        # Сначала запуск (он ставит свой статус), затем жёлтый статус падения,
+        # чтобы он остался видимым на этом тике.
         self._start_airplay()
+        self._set_status(
+            f"приёмник упал — перезапуск, попытка "
+            f"{self.engine_failures}/{RESPAWN_MAX_ATTEMPTS}", "#f59e0b")
 
     def restart_receiver(self) -> None:
         self._restart()
@@ -760,6 +774,11 @@ class MirrorPad:
             self._update_usb()
             return
 
+        if self._restarting:
+            # Окно рестарта (до root.after(900, _start)): статус уже «перезапуск…»,
+            # логику смерти приёмника не обрабатываем.
+            return
+
         if not engine_main_alive():
             self.video_hwnd = None
             self.display_done = False
@@ -782,9 +801,11 @@ class MirrorPad:
                 self.display_done = True
                 set_fullscreen(hwnd, self.settings["fullscreen"])
                 user32.SetForegroundWindow(hwnd)
+                # Тост показываем до iconify: минимизация панели не должна
+                # уводить с экрана owned-окно уведомления.
+                self._show_toast("iPad подключён — идёт трансляция")
                 if self.settings["fullscreen"]:
                     self._hide_panel()
-                self._show_toast("iPad подключён — идёт трансляция")
         else:
             self._set_sleep_allowed(False)
             self.display_done = False
