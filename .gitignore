@@ -1,0 +1,14 @@
+# Виртуальные окружения (пересобираются, в git не нужны)
+.venv/
+usb-venv/
+
+# Python
+__pycache__/
+*.pyc
+
+# Логи
+usb-mode.log
+
+# Системный мусор
+Thumbs.db
+desktop.ini

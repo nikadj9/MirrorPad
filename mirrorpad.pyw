@@ -1,0 +1,761 @@
+"""MirrorPad — дублирование экрана iPad на ПК.
+
+Запускает встроенный приёмник, следит за подключением iPad и разворачивает
+окно с картинкой на весь экран. Качество (разрешение, кадры/с, H.265),
+звук и способ подключения (Wi-Fi / USB-кабель) настраиваются в панели.
+"""
+
+import ctypes
+import ctypes.wintypes as wt
+import json
+import os
+import socket
+import subprocess
+import sys
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+
+APP_TITLE = "MirrorPad — экран iPad на ПК"
+MUTEX_NAME = "MirrorPad.SingleInstance"
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+
+CREATE_NO_WINDOW = 0x08000000
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_TERMINATE = 0x0001
+TH32CS_SNAPPROCESS = 0x00000002
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+SW_RESTORE = 9
+SW_MAXIMIZE = 3
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
+GWL_STYLE = -16
+GA_ROOT = 2
+WS_CAPTION = 0x00C00000
+WS_THICKFRAME = 0x00040000
+MONITOR_DEFAULTTONEAREST = 2
+HWND_TOPMOST = ctypes.c_void_p(-1)
+HWND_NOTOPMOST = ctypes.c_void_p(-2)
+HWND_TOP = ctypes.c_void_p(0)
+ERROR_ALREADY_EXISTS = 183
+VK_CONTROL, VK_MENU, VK_M, VK_W = 0x11, 0x12, 0x4D, 0x57
+USB_PORT = 8099
+
+
+def base_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+BASE = base_dir()
+ENGINE_DIR = BASE / "engine"
+ENGINE_EXE = ENGINE_DIR / "uxplay-windows.exe"
+ENGINE_MAIN = "uxplay-windows.exe"
+USB_PYTHON = BASE / "usb-venv" / "Scripts" / "python.exe"
+SETTINGS_FILE = BASE / "settings.json"
+
+RESOLUTIONS = [
+    ("Авто — 1920×1080", 1920, 1080),
+    ("Высокое — 2360×1640", 2360, 1640),
+    ("Нативное iPad — 2732×2048", 2732, 2048),
+    ("4K — 3840×2160 (нужен H.265)", 3840, 2160),
+]
+FPS_CHOICES = ["30", "60", "120"]
+
+DEFAULT_SETTINGS = {
+    "mode": "airplay",
+    "resolution": 2,
+    "fps": 60,
+    "h265": False,
+    "audio": True,
+    "fullscreen": True,
+    "low_latency": True,
+}
+
+kernel32.OpenProcess.restype = wt.HANDLE
+kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+kernel32.CreateMutexW.restype = wt.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wt.HANDLE, wt.DWORD, ctypes.c_wchar_p, ctypes.POINTER(wt.DWORD)]
+kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.IsWindow.argtypes = [wt.HWND]
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+user32.GetWindowTextW.argtypes = [wt.HWND, ctypes.c_wchar_p, ctypes.c_int]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
+user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.MonitorFromWindow.restype = wt.HANDLE
+user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wt.DWORD),
+        ("cntUsage", wt.DWORD),
+        ("th32ProcessID", wt.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wt.DWORD),
+        ("cntThreads", wt.DWORD),
+        ("th32ParentProcessID", wt.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wt.DWORD),
+        ("szExeFile", wt.WCHAR * 260),
+    ]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT),
+                ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+
+def _process_path(pid: int) -> str:
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        size = wt.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _all_pids() -> list[int]:
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == INVALID_HANDLE_VALUE:
+        return []
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    pids = []
+    try:
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            pids.append(entry.th32ProcessID)
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+    return pids
+
+
+def processes_from(folder: Path) -> list[tuple[int, str]]:
+    root = str(folder).lower() + os.sep
+    found = []
+    for pid in _all_pids():
+        path = _process_path(pid)
+        if path and path.lower().startswith(root):
+            found.append((pid, path))
+    return found
+
+
+def engine_processes() -> list[tuple[int, str]]:
+    return processes_from(ENGINE_DIR)
+
+
+def engine_main_alive() -> bool:
+    return any(Path(p).name.lower() == ENGINE_MAIN for _, p in engine_processes())
+
+
+def kill(pids) -> None:
+    for pid in pids:
+        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+        if handle:
+            kernel32.TerminateProcess(handle, 1)
+            kernel32.CloseHandle(handle)
+
+
+def stop_engine() -> None:
+    kill(pid for pid, _ in engine_processes())
+
+
+def visible_windows() -> list[tuple[int, int, str]]:
+    result = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def callback(hwnd, _):
+        if user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                pid = wt.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                result.append((hwnd, pid.value, buf.value))
+        return True
+
+    user32.EnumWindows(callback, 0)
+    return result
+
+
+def find_video_window() -> int | None:
+    engine_pids = {pid for pid, _ in engine_processes()}
+    for hwnd, pid, _ in visible_windows():
+        if pid in engine_pids:
+            return hwnd
+    return None
+
+
+def set_fullscreen(hwnd: int, on: bool) -> None:
+    """on: рамка без заголовка на весь монитор; off: обычное окно по центру."""
+    style = user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
+    if on:
+        style &= ~WS_CAPTION & ~WS_THICKFRAME
+    else:
+        style |= WS_CAPTION | WS_THICKFRAME
+    user32.SetWindowLongPtrW(hwnd, GWL_STYLE, style)
+
+    info = MONITORINFO()
+    info.cbSize = ctypes.sizeof(info)
+    monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    if monitor:
+        user32.GetMonitorInfoW(monitor, ctypes.byref(info))
+        screen, area = info.rcMonitor, info.rcWork
+    else:
+        screen = area = wt.RECT(0, 0, user32.GetSystemMetrics(0),
+                                user32.GetSystemMetrics(1))
+
+    if on:
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, screen.left, screen.top,
+                            screen.right - screen.left,
+                            screen.bottom - screen.top,
+                            SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+        return
+
+    width = int((area.right - area.left) * 0.66)
+    height = width * 3 // 4
+    max_height = int((area.bottom - area.top) * 0.85)
+    if height > max_height:
+        height = max_height
+        width = height * 4 // 3
+    left = area.left + (area.right - area.left - width) // 2
+    top = area.top + (area.bottom - area.top - height) // 2
+    user32.SetWindowPos(hwnd, HWND_NOTOPMOST, left, top, width, height,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+
+
+def load_settings() -> dict:
+    data = dict(DEFAULT_SETTINGS)
+    try:
+        saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        if isinstance(saved, dict):
+            for key in DEFAULT_SETTINGS:
+                if key in saved:
+                    data[key] = saved[key]
+    except (OSError, ValueError):
+        pass
+    return data
+
+
+def save_settings(data: dict) -> None:
+    try:
+        SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                                 encoding="utf-8")
+    except OSError:
+        pass
+
+
+def arguments_file() -> Path:
+    return Path(os.environ.get("APPDATA", "")) / "leapbtw" / "uxplay-windows" / "arguments.txt"
+
+
+def engine_arguments(settings: dict) -> str:
+    _, width, height = RESOLUTIONS[settings["resolution"]]
+    fps = int(settings["fps"])
+    parts = ["-n", socket.gethostname(), "-nh",
+             "-s", f"{width}x{height}@{fps}", "-fps", str(fps)]
+    if settings["h265"]:
+        parts.append("-h265")
+    if not settings["audio"]:
+        parts += ["-as", "0"]
+    if settings["low_latency"]:
+        parts += ["-vsync", "no"]
+    return " ".join(parts)
+
+
+def write_arguments(settings: dict) -> None:
+    path = arguments_file()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(engine_arguments(settings) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def acquire_single_instance() -> bool:
+    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    if not handle:
+        return True
+    return kernel32.GetLastError() != ERROR_ALREADY_EXISTS
+
+
+def activate_running_instance() -> None:
+    for hwnd, _, title in visible_windows():
+        if title == APP_TITLE:
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetForegroundWindow(hwnd)
+            return
+
+
+def chrome_path() -> str | None:
+    candidates = [
+        Path(os.environ.get("ProgramFiles", "")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("ProgramFiles(x86)", "")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("ProgramFiles", "")) / "Microsoft/Edge/Application/msedge.exe",
+        Path(os.environ.get("ProgramFiles(x86)", "")) / "Microsoft/Edge/Application/msedge.exe",
+    ]
+    for path in candidates:
+        if path.exists():
+            return str(path)
+    return None
+
+
+class MirrorPad:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.settings = load_settings()
+        self.video_hwnd: int | None = None
+        self.display_done = False
+        self.panel_hidden = False
+        self.hotkey_latch: dict[int, bool] = {}
+        self.usb_proc: subprocess.Popen | None = None
+        self.usb_browser: subprocess.Popen | None = None
+        self.usb_log = BASE / "usb-mode.log"
+
+        root.title(APP_TITLE)
+        root.resizable(False, False)
+        root.configure(bg="#f3f4f6")
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+
+        self._build_ui()
+        self._sync_widgets()
+        self._start()
+
+        self.root.after(300, self._poll)
+
+    # ---------- интерфейс ----------
+
+    def _build_ui(self) -> None:
+        header = tk.Frame(self.root, bg="#f3f4f6")
+        header.pack(fill="x", padx=18, pady=(14, 2))
+        self.dot = tk.Canvas(header, width=14, height=14, bg="#f3f4f6",
+                             highlightthickness=0)
+        self.dot.pack(side="left")
+        self.dot_id = self.dot.create_oval(2, 2, 12, 12, fill="#f59e0b", outline="")
+        tk.Label(header, text="  Статус:", bg="#f3f4f6", fg="#374151",
+                 font=("Segoe UI", 10)).pack(side="left")
+        self.status = tk.Label(header, text="запуск…", bg="#f3f4f6",
+                               fg="#111827", font=("Segoe UI", 10, "bold"))
+        self.status.pack(side="left")
+
+        self.hint = tk.Label(
+            self.root, bg="#f3f4f6", fg="#4b5563", justify="left", anchor="w",
+            font=("Segoe UI", 9),
+            text=(
+                "1. На iPad: Пункт управления → «Повтор экрана».\n"
+                f"2. Выберите «{socket.gethostname()}».\n"
+                "iPad и ПК должны быть в одной сети.\n"
+                "Ctrl+Alt+M — панель, Ctrl+Alt+W — окно/полный экран."
+            ),
+        )
+        self.hint.pack(fill="x", padx=18, pady=(6, 0))
+
+        box = tk.LabelFrame(self.root, text=" Настройки ", bg="#f3f4f6",
+                            fg="#374151", font=("Segoe UI", 9),
+                            bd=1, relief="groove")
+        box.pack(fill="x", padx=14, pady=(10, 0))
+        grid = tk.Frame(box, bg="#f3f4f6")
+        grid.pack(fill="x", padx=10, pady=8)
+        grid.columnconfigure(1, weight=1)
+
+        def label(row: int, text: str) -> None:
+            tk.Label(grid, text=text, bg="#f3f4f6", fg="#374151",
+                     font=("Segoe UI", 9)).grid(row=row, column=0, sticky="w",
+                                                pady=2, padx=(0, 10))
+
+        label(0, "Разрешение")
+        self.cb_res = ttk.Combobox(grid, state="readonly", width=30,
+                                   values=[r[0] for r in RESOLUTIONS])
+        self.cb_res.grid(row=0, column=1, sticky="w", pady=2)
+        self.cb_res.bind("<<ComboboxSelected>>", lambda _e: self._update_note())
+
+        label(1, "Кадры в секунду")
+        self.cb_fps = ttk.Combobox(grid, state="readonly", width=8,
+                                   values=FPS_CHOICES)
+        self.cb_fps.grid(row=1, column=1, sticky="w", pady=2)
+        self.cb_fps.bind("<<ComboboxSelected>>", lambda _e: self._update_note())
+
+        label(2, "Подключение")
+        self.cb_mode = ttk.Combobox(
+            grid, state="readonly", width=30,
+            values=["Wi-Fi (AirPlay)", "USB-кабель (Developer Mode)"])
+        self.cb_mode.grid(row=2, column=1, sticky="w", pady=2)
+        self.cb_mode.bind("<<ComboboxSelected>>", lambda _e: self._update_note())
+
+        self.var_h265 = tk.BooleanVar()
+        self.var_audio = tk.BooleanVar()
+        self.var_full = tk.BooleanVar()
+        self.var_lowlat = tk.BooleanVar()
+        self.var_h265.trace_add("write", lambda *_: self._update_note())
+        self.var_full.trace_add("write", lambda *_: self._update_note())
+        checks = tk.Frame(grid, bg="#f3f4f6")
+        checks.grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(checks, text="H.265 (лучше картинка при том же битрейте)",
+                        variable=self.var_h265).grid(row=0, column=0, sticky="w")
+        ttk.Checkbutton(checks, text="Звук iPad", variable=self.var_audio
+                        ).grid(row=0, column=1, sticky="w", padx=(14, 0))
+        ttk.Checkbutton(checks, text="На весь экран", variable=self.var_full
+                        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(checks, text="Низкая задержка (без синхронизации A/V)",
+                        variable=self.var_lowlat
+                        ).grid(row=1, column=1, sticky="w", padx=(14, 0), pady=(2, 0))
+
+        self.note = tk.Label(box, text="", bg="#f3f4f6", fg="#b45309",
+                             font=("Segoe UI", 8), justify="left", wraplength=400)
+        self.note.pack(fill="x", padx=12, pady=(0, 6))
+
+        buttons = tk.Frame(self.root, bg="#f3f4f6")
+        buttons.pack(fill="x", padx=18, pady=12)
+        self.btn_show = ttk.Button(buttons, text="Показать окно",
+                                   command=self.show_video, state="disabled")
+        self.btn_show.pack(side="left")
+        self.btn_window = ttk.Button(buttons, text="Режим окна",
+                                     command=self.toggle_window_mode,
+                                     state="disabled")
+        self.btn_window.pack(side="left", padx=(8, 0))
+        self.btn_apply = ttk.Button(buttons, text="Применить",
+                                    command=self.apply_settings)
+        self.btn_apply.pack(side="left", padx=8)
+        ttk.Button(buttons, text="Выход", command=self.quit).pack(side="right")
+
+    def _sync_widgets(self) -> None:
+        s = self.settings
+        self.cb_res.current(max(0, min(s["resolution"], len(RESOLUTIONS) - 1)))
+        self.cb_fps.set(str(s["fps"]) if str(s["fps"]) in FPS_CHOICES else "60")
+        self.cb_mode.current(1 if s["mode"] == "usb" else 0)
+        self.var_h265.set(bool(s["h265"]))
+        self.var_audio.set(bool(s["audio"]))
+        self.var_full.set(bool(s["fullscreen"]))
+        self.var_lowlat.set(bool(s["low_latency"]))
+        self._sync_window_button()
+        self._update_note()
+
+    def _collect_widgets(self) -> dict:
+        return {
+            "mode": "usb" if self.cb_mode.current() == 1 else "airplay",
+            "resolution": self.cb_res.current(),
+            "fps": int(self.cb_fps.get()),
+            "h265": self.var_h265.get(),
+            "audio": self.var_audio.get(),
+            "fullscreen": self.var_full.get(),
+            "low_latency": self.var_lowlat.get(),
+        }
+
+    def _update_note(self) -> None:
+        s = self._collect_widgets()
+        _, width, height = RESOLUTIONS[s["resolution"]]
+        text = ""
+        if width * height > 1920 * 1080 and not s["h265"]:
+            text = "Больше 1080p лучше работает с включённым H.265."
+        elif s["mode"] == "usb":
+            text = ("USB-режим требует Developer Mode на iPad и установленного "
+                    "pymobiledevice3 в папке usb-venv. Developer Mode нельзя "
+                    "включить, пока на iPad установлен код-пароль.")
+        elif s["fps"] >= 120:
+            text = "120 кадров/с поддерживают только iPad Pro — остальные отдадут 60."
+        self.note.configure(text=text)
+
+    def _set_status(self, text: str, color: str) -> None:
+        self.status.configure(text=text)
+        self.dot.itemconfigure(self.dot_id, fill=color)
+
+    # ---------- запуск / остановка ----------
+
+    def _start(self) -> None:
+        self.video_hwnd = None
+        self.display_done = False
+        if self.settings["mode"] == "usb":
+            self._start_usb()
+        else:
+            self._start_airplay()
+
+    def _start_airplay(self) -> None:
+        if not ENGINE_EXE.exists():
+            self._set_status("приёмник не найден", "#dc2626")
+            messagebox.showerror(APP_TITLE,
+                                 f"Не найден файл приёмника:\n{ENGINE_EXE}\n\n"
+                                 "Папка engine должна лежать рядом с MirrorPad.")
+            return
+        write_arguments(self.settings)
+        if not engine_main_alive():
+            subprocess.Popen([str(ENGINE_EXE)], cwd=str(ENGINE_DIR),
+                             creationflags=CREATE_NO_WINDOW, close_fds=True)
+            self._set_status("запуск приёмника…", "#f59e0b")
+        else:
+            self._set_status("ожидание iPad…", "#f59e0b")
+
+    def _start_usb(self) -> None:
+        if not USB_PYTHON.exists():
+            self._set_status("USB-режим недоступен", "#dc2626")
+            self.note.configure(
+                text="Для USB-режима нужен pymobiledevice3: "
+                     f"положите окружение в {USB_PYTHON.parent.parent}.")
+            return
+        if not chrome_path():
+            self._set_status("не найден браузер", "#dc2626")
+            self.note.configure(text="Для USB-режима нужен Chrome или Edge.")
+            return
+        self._set_status("запуск USB-потока…", "#f59e0b")
+        log = open(self.usb_log, "w", encoding="utf-8", errors="replace")
+        self.usb_proc = subprocess.Popen(
+            [str(USB_PYTHON), "-m", "pymobiledevice3", "--reconnect",
+             "developer", "core-device", "display", "serve-web",
+             "--http-port", str(USB_PORT)],
+            cwd=str(BASE), creationflags=CREATE_NO_WINDOW,
+            stdout=log, stderr=subprocess.STDOUT)
+        self.root.after(2500, self._open_usb_view)
+
+    def _open_usb_view(self) -> None:
+        if self.usb_proc is None or self.usb_proc.poll() is not None:
+            self._set_status("USB-поток не запустился", "#dc2626")
+            self.note.configure(text=self._usb_error())
+            return
+        self.usb_browser = subprocess.Popen(
+            [chrome_path(), f"--app=http://127.0.0.1:{USB_PORT}/",
+             "--start-fullscreen", "--new-window"])
+        self._set_status("USB-поток запущен", "#16a34a")
+
+    def _usb_error(self) -> str:
+        try:
+            text = self.usb_log.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "USB-поток завершился. Подробности в usb-mode.log."
+        lines = [ln for ln in text.splitlines() if "ERROR" in ln or "Error" in ln]
+        return (lines[-1][:400] if lines else
+                "USB-поток завершился. Подробности в usb-mode.log.")
+
+    def _stop_all(self) -> None:
+        stop_engine()
+        if self.usb_proc and self.usb_proc.poll() is None:
+            kill([self.usb_proc.pid] + [p for p, _ in processes_from(USB_PYTHON.parent.parent)])
+        if self.usb_browser and self.usb_browser.poll() is None:
+            self.usb_browser.terminate()
+        self.usb_proc = None
+        self.usb_browser = None
+
+    def apply_settings(self) -> None:
+        new = self._collect_widgets()
+        old = self.settings
+        self.settings = new
+        save_settings(new)
+        self._update_note()
+        self._sync_window_button()
+        if new == old:
+            return
+        stream_keys = set(new) - {"fullscreen"}
+        if any(new[k] != old[k] for k in stream_keys):
+            self._restart()
+        elif new["fullscreen"] != old["fullscreen"] and self.video_hwnd \
+                and user32.IsWindow(self.video_hwnd):
+            set_fullscreen(self.video_hwnd, new["fullscreen"])
+            user32.SetForegroundWindow(self.video_hwnd)
+            self.display_done = True
+            if not self.panel_hidden:
+                self._hide_panel()
+
+    def _restart(self) -> None:
+        self.video_hwnd = None
+        self.display_done = False
+        self._restore_panel()
+        self.btn_show.configure(state="disabled")
+        self._set_status("перезапуск…", "#f59e0b")
+        self._stop_all()
+        self.root.after(900, self._start)
+
+    def restart_receiver(self) -> None:
+        self._restart()
+
+    def show_video(self) -> None:
+        if self.settings["mode"] == "usb":
+            if self.usb_browser and self.usb_browser.poll() is None:
+                return
+            self._open_usb_view()
+            return
+        if self.video_hwnd and user32.IsWindow(self.video_hwnd):
+            set_fullscreen(self.video_hwnd, self.settings["fullscreen"])
+            user32.SetForegroundWindow(self.video_hwnd)
+            self.display_done = True
+
+    def toggle_window_mode(self) -> None:
+        """Переключение полноэкранный ↔ оконный без перезапуска потока."""
+        if self.settings["mode"] == "usb":
+            self.note.configure(
+                text="В USB-режиме окно браузера — переключите F11 в нём.")
+            return
+        self.settings["fullscreen"] = not self.settings["fullscreen"]
+        self.var_full.set(self.settings["fullscreen"])
+        save_settings(self.settings)
+        if self.video_hwnd and user32.IsWindow(self.video_hwnd):
+            set_fullscreen(self.video_hwnd, self.settings["fullscreen"])
+            user32.SetForegroundWindow(self.video_hwnd)
+        self.display_done = True
+        if not self.panel_hidden:
+            self._hide_panel()
+        self._sync_window_button()
+
+    def _sync_window_button(self) -> None:
+        text = ("Вернуть полный экран" if not self.settings["fullscreen"]
+                else "Режим окна")
+        self.btn_window.configure(text=text)
+
+    # ---------- панель ----------
+
+    def _hide_panel(self) -> None:
+        if not self.panel_hidden:
+            self.panel_hidden = True
+            self.root.iconify()
+
+    def _restore_panel(self) -> None:
+        if self.panel_hidden:
+            self.panel_hidden = False
+            self.root.deiconify()
+            self.root.lift()
+
+    def _panel_hwnd(self) -> int:
+        return user32.GetAncestor(self.root.winfo_id(), GA_ROOT)
+
+    def _raise_panel(self) -> None:
+        hwnd = self._panel_hwnd()
+        user32.SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+        user32.SetForegroundWindow(hwnd)
+
+    def _toggle_panel(self) -> None:
+        if self.panel_hidden:
+            if self.video_hwnd and user32.IsWindow(self.video_hwnd):
+                user32.SetWindowPos(self.video_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED)
+            self._restore_panel()
+            self._raise_panel()
+        else:
+            if self.video_hwnd and user32.IsWindow(self.video_hwnd):
+                set_fullscreen(self.video_hwnd, self.settings["fullscreen"])
+                user32.SetForegroundWindow(self.video_hwnd)
+            self._hide_panel()
+
+    # ---------- цикл ----------
+
+    def _poll(self) -> None:
+        try:
+            if self._hotkey_pressed(VK_M):
+                self._toggle_panel()
+            elif self._hotkey_pressed(VK_W):
+                self.toggle_window_mode()
+            self.poll_tick = getattr(self, "poll_tick", 0) + 1
+            if self.poll_tick % 6 == 0:
+                self._update()
+        except Exception as exc:
+            self._set_status(f"ошибка: {exc}", "#dc2626")
+        self.root.after(100, self._poll)
+
+    def _hotkey_pressed(self, vk: int) -> bool:
+        ctrl = user32.GetAsyncKeyState(VK_CONTROL)
+        alt = user32.GetAsyncKeyState(VK_MENU)
+        key = user32.GetAsyncKeyState(vk)
+        mods = ((ctrl | alt) & 0x8000) or ((ctrl | alt) & 0x0001)
+        if (key & 0x8000 or key & 0x0001) and mods:
+            if not self.hotkey_latch.get(vk):
+                self.hotkey_latch[vk] = True
+                return True
+        else:
+            self.hotkey_latch[vk] = False
+        return False
+
+    def _update(self) -> None:
+        if self.settings["mode"] == "usb":
+            self._update_usb()
+            return
+
+        if not engine_main_alive():
+            self.video_hwnd = None
+            self.display_done = False
+            self.btn_show.configure(state="disabled")
+            self._restore_panel()
+            self._set_status("приёмник остановлен — нажмите «Применить»", "#dc2626")
+            return
+
+        hwnd = find_video_window()
+        self.video_hwnd = hwnd
+        if hwnd:
+            self._set_status("iPad подключён — идёт трансляция", "#16a34a")
+            self.btn_show.configure(state="normal")
+            self.btn_window.configure(state="normal")
+            if not self.display_done:
+                self.display_done = True
+                set_fullscreen(hwnd, self.settings["fullscreen"])
+                user32.SetForegroundWindow(hwnd)
+                if self.settings["fullscreen"]:
+                    self._hide_panel()
+        else:
+            self.display_done = False
+            self.btn_show.configure(state="disabled")
+            self.btn_window.configure(state="disabled")
+            self._restore_panel()
+            self._set_status("ожидание iPad…", "#f59e0b")
+
+    def _update_usb(self) -> None:
+        if self.usb_proc is None or self.usb_proc.poll() is not None:
+            self.btn_show.configure(state="disabled")
+            self._set_status("USB-поток завершился", "#dc2626")
+            if self.usb_proc is not None:
+                self.note.configure(text=self._usb_error())
+                self.usb_proc = None
+            return
+        self.btn_show.configure(state="normal")
+        if self.usb_browser is None or self.usb_browser.poll() is not None:
+            self._set_status("USB-поток готов — нажмите «Показать окно»", "#f59e0b")
+        else:
+            self._set_status("USB-поток — идёт трансляция", "#16a34a")
+
+    def quit(self) -> None:
+        try:
+            self._stop_all()
+        finally:
+            self.root.destroy()
+
+
+def main() -> None:
+    if not acquire_single_instance():
+        activate_running_instance()
+        sys.exit(0)
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+    root = tk.Tk()
+    style = ttk.Style(root)
+    if "vista" in style.theme_names():
+        style.theme_use("vista")
+    MirrorPad(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
