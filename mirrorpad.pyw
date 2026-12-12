@@ -501,13 +501,15 @@ class MirrorPad:
     # ---------- запуск / остановка ----------
 
     def _start(self) -> None:
-        self.video_hwnd = None
-        self.display_done = False
-        if self.settings["mode"] == "usb":
-            self._start_usb()
-        else:
-            self._start_airplay()
-        self._restarting = False
+        try:
+            self.video_hwnd = None
+            self.display_done = False
+            if self.settings["mode"] == "usb":
+                self._start_usb()
+            else:
+                self._start_airplay()
+        finally:
+            self._restarting = False
 
     def _start_airplay(self) -> None:
         if not ENGINE_EXE.exists():
