@@ -8,6 +8,7 @@ __pycache__/
 
 # Логи
 usb-mode.log
+mirrorpad-events.log
 
 # Системный мусор
 Thumbs.db

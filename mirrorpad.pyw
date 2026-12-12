@@ -14,8 +14,9 @@ import subprocess
 import sys
 import time
 import tkinter as tk
+import winreg
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import messagebox, scrolledtext, ttk
 
 APP_TITLE = "MirrorPad — экран iPad на ПК"
 MUTEX_NAME = "MirrorPad.SingleInstance"
@@ -51,6 +52,9 @@ ES_SYSTEM_REQUIRED = 0x00000001
 RESPAWN_DELAY = 3.0
 RESPAWN_BACKOFF_CAP = 30.0
 RESPAWN_MAX_ATTEMPTS = 5
+EVENT_LOG_LIMIT = 200
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE = "MirrorPad"
 
 
 def base_dir() -> Path:
@@ -82,6 +86,16 @@ DEFAULT_SETTINGS = {
     "audio": True,
     "fullscreen": True,
     "low_latency": True,
+}
+
+# Пресеты одним кликом: режим подключения (mode) намеренно не трогаем.
+PRESETS = {
+    "Рисование": {"resolution": 0, "fps": 60, "h265": False, "audio": True,
+                  "fullscreen": True, "low_latency": True},
+    "Текст": {"resolution": 2, "fps": 60, "h265": True, "audio": False,
+              "fullscreen": True, "low_latency": True},
+    "Кино": {"resolution": 3, "fps": 60, "h265": True, "audio": True,
+             "fullscreen": True, "low_latency": False},
 }
 
 kernel32.OpenProcess.restype = wt.HANDLE
@@ -280,6 +294,41 @@ def save_settings(data: dict) -> None:
         pass
 
 
+def autostart_command() -> str:
+    """Значение для HKCU\\...\\Run: MirrorPad.cmd, а без него — pythonw + скрипт."""
+    cmd = BASE / "MirrorPad.cmd"
+    if cmd.exists():
+        return f'"{cmd}"'
+    exe = Path(sys.executable)
+    pythonw = exe.with_name("pythonw.exe") if exe.stem.lower() == "python" else exe
+    script = BASE / "mirrorpad.pyw"
+    return f'"{pythonw}" "{script}"'
+
+
+def autostart_enabled() -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            winreg.QueryValueEx(key, RUN_VALUE)
+        return True
+    except OSError:
+        return False
+
+
+def set_autostart(enable: bool) -> None:
+    key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY)
+    try:
+        if enable:
+            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ,
+                              autostart_command())
+        else:
+            try:
+                winreg.DeleteValue(key, RUN_VALUE)
+            except FileNotFoundError:
+                pass
+    finally:
+        winreg.CloseKey(key)
+
+
 def arguments_file() -> Path:
     return Path(os.environ.get("APPDATA", "")) / "leapbtw" / "uxplay-windows" / "arguments.txt"
 
@@ -350,6 +399,11 @@ class MirrorPad:
         self.respawn_at = 0.0
         self._restarting: bool = False
         self._toast: tk.Toplevel | None = None
+        self.event_log: list[str] = []
+        self.event_log_file = BASE / "mirrorpad-events.log"
+        self._log_window: tk.Toplevel | None = None
+        self._engine_seen_alive = False
+        self._engine_dead_logged = False
 
         root.title(APP_TITLE)
         root.resizable(False, False)
@@ -361,6 +415,7 @@ class MirrorPad:
         self._start()
 
         self.root.after(300, self._poll)
+        self._log_event("Панель запущена")
 
     # ---------- интерфейс ----------
 
@@ -388,6 +443,15 @@ class MirrorPad:
             ),
         )
         self.hint.pack(fill="x", padx=18, pady=(6, 0))
+
+        presets = tk.Frame(self.root, bg="#f3f4f6")
+        presets.pack(fill="x", padx=18, pady=(8, 0))
+        tk.Label(presets, text="Пресеты:", bg="#f3f4f6", fg="#374151",
+                 font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        for name in PRESETS:
+            ttk.Button(presets, text=name,
+                       command=lambda n=name: self.apply_preset(n)
+                       ).pack(side="left", padx=(0, 6))
 
         box = tk.LabelFrame(self.root, text=" Настройки ", bg="#f3f4f6",
                             fg="#374151", font=("Segoe UI", 9),
@@ -455,6 +519,13 @@ class MirrorPad:
         self.btn_apply = ttk.Button(buttons, text="Применить",
                                     command=self.apply_settings)
         self.btn_apply.pack(side="left", padx=8)
+        self.var_autostart = tk.BooleanVar(value=autostart_enabled())
+        ttk.Checkbutton(buttons, text="Автозапуск с Windows",
+                        variable=self.var_autostart,
+                        command=self._toggle_autostart).pack(side="left",
+                                                             padx=8)
+        ttk.Button(buttons, text="Журнал",
+                   command=self._toggle_log_window).pack(side="left", padx=8)
         ttk.Button(buttons, text="Выход", command=self.quit).pack(side="right")
 
     def _sync_widgets(self) -> None:
@@ -498,6 +569,55 @@ class MirrorPad:
         self.status.configure(text=text)
         self.dot.itemconfigure(self.dot_id, fill=color)
 
+    def _toggle_autostart(self) -> None:
+        enable = self.var_autostart.get()
+        try:
+            set_autostart(enable)
+        except OSError as exc:
+            self.var_autostart.set(not enable)
+            self._set_status(f"автозапуск: ошибка — {exc}", "#dc2626")
+            return
+        if enable:
+            self._set_status("автозапуск включён", "#16a34a")
+        else:
+            self._set_status("автозапуск выключен", "#f59e0b")
+
+    # ---------- журнал событий ----------
+
+    def _log_event(self, text: str) -> None:
+        """Запись в память (до 200 строк) и в файл; ошибки диска игнорируем."""
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.event_log.append(f"{stamp} | {text}")
+        del self.event_log[:-EVENT_LOG_LIMIT]
+        try:
+            with open(self.event_log_file, "a", encoding="utf-8",
+                      errors="replace") as handle:
+                handle.write(f"{stamp} | {text}\n")
+        except OSError:
+            pass
+
+    def _toggle_log_window(self) -> None:
+        window = self._log_window
+        if window is not None and window.winfo_exists():
+            window.destroy()
+            self._log_window = None
+            return
+        window = tk.Toplevel(self.root)
+        self._log_window = window
+        window.title("Журнал событий MirrorPad")
+        window.geometry("640x360")
+        view = scrolledtext.ScrolledText(window, wrap="none", state="disabled",
+                                         font=("Consolas", 9))
+        view.pack(fill="both", expand=True)
+        view.insert("1.0", "\n".join(self.event_log) if self.event_log
+                    else "Журнал пуст.")
+
+        def close() -> None:
+            self._log_window = None
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", close)
+
     # ---------- запуск / остановка ----------
 
     def _start(self) -> None:
@@ -522,6 +642,7 @@ class MirrorPad:
         if not engine_main_alive():
             subprocess.Popen([str(ENGINE_EXE)], cwd=str(ENGINE_DIR),
                              creationflags=CREATE_NO_WINDOW, close_fds=True)
+            self._log_event("Airplay-приёмник запущен")
             self._set_status("запуск приёмника…", "#f59e0b")
         else:
             self._set_status("ожидание iPad…", "#f59e0b")
@@ -545,6 +666,7 @@ class MirrorPad:
              "--http-port", str(USB_PORT)],
             cwd=str(BASE), creationflags=CREATE_NO_WINDOW,
             stdout=log, stderr=subprocess.STDOUT)
+        self._log_event("USB-поток запущен")
         self.root.after(2500, self._open_usb_view)
 
     def _open_usb_view(self) -> None:
@@ -609,11 +731,30 @@ class MirrorPad:
         self.display_done = False
         self.engine_failures = 0
         self.respawn_at = 0.0
+        self._engine_seen_alive = False
+        self._engine_dead_logged = False
         self._restore_panel()
         self.btn_show.configure(state="disabled")
         self._set_status("перезапуск…", "#f59e0b")
         self._stop_all()
         self.root.after(900, self._start)
+
+    def apply_preset(self, name: str) -> None:
+        """Пресет одним кликом: мердж с текущими настройками, mode не трогаем."""
+        preset = PRESETS.get(name)
+        if preset is None:
+            return
+        old = self.settings
+        new = dict(old)
+        new.update(preset)
+        self.settings = new
+        self._sync_widgets()
+        save_settings(new)
+        stream_keys = set(new) - {"fullscreen"}
+        if any(new[k] != old[k] for k in stream_keys):
+            self._restart()
+        else:
+            self._set_status(f"пресет: {name}", "#16a34a")
 
     def _respawn_engine(self) -> None:
         """Авто-перезапуск приёмника с задержкой и backoff (только airplay)."""
@@ -629,6 +770,8 @@ class MirrorPad:
             self._set_status("приёмник упал — перезапуск…", "#f59e0b")
             return
         self.engine_failures += 1
+        if self.engine_failures >= RESPAWN_MAX_ATTEMPTS:
+            self._log_event("Приёмник не восстанавливается — нужен ручной рестарт")
         delay = min(RESPAWN_DELAY * 2 ** (self.engine_failures - 1),
                     RESPAWN_BACKOFF_CAP)
         self.respawn_at = now + delay
@@ -782,6 +925,10 @@ class MirrorPad:
             return
 
         if not engine_main_alive():
+            if self._engine_seen_alive and not self._engine_dead_logged:
+                self._log_event("Приёмник упал")
+                self._engine_dead_logged = True
+            self._engine_seen_alive = False
             self.video_hwnd = None
             self.display_done = False
             self.btn_show.configure(state="disabled")
@@ -790,8 +937,15 @@ class MirrorPad:
             self._respawn_engine()
             return
 
+        attempts = self.engine_failures
+        if self._engine_dead_logged:
+            self._log_event(
+                f"Приёмник восстановлен (попытка {max(attempts, 1)})")
+            self._engine_dead_logged = False
+        self._engine_seen_alive = True
         self.engine_failures = 0
         self.respawn_at = 0.0
+        prev_hwnd = self.video_hwnd
         hwnd = find_video_window()
         self.video_hwnd = hwnd
         if hwnd:
@@ -801,6 +955,7 @@ class MirrorPad:
             self.btn_window.configure(state="normal")
             if not self.display_done:
                 self.display_done = True
+                self._log_event("iPad подключён — идёт трансляция")
                 set_fullscreen(hwnd, self.settings["fullscreen"])
                 user32.SetForegroundWindow(hwnd)
                 # Тост показываем до iconify: минимизация панели не должна
@@ -809,6 +964,8 @@ class MirrorPad:
                 if self.settings["fullscreen"]:
                     self._hide_panel()
         else:
+            if prev_hwnd:
+                self._log_event("iPad отключён")
             self._set_sleep_allowed(False)
             self.display_done = False
             self.btn_show.configure(state="disabled")
@@ -822,6 +979,7 @@ class MirrorPad:
             self.btn_show.configure(state="disabled")
             self._set_status("USB-поток завершился", "#dc2626")
             if self.usb_proc is not None:
+                self._log_event("USB-поток завершился")
                 self.note.configure(text=self._usb_error())
                 self.usb_proc = None
             return
@@ -833,6 +991,7 @@ class MirrorPad:
             self._set_status("USB-поток — идёт трансляция", "#16a34a")
 
     def quit(self) -> None:
+        self._log_event("Выход")
         try:
             self._stop_all()
         finally:
