@@ -13,6 +13,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import zlib
@@ -56,6 +57,8 @@ PW_RENDERFULLCONTENT = 2
 COINIT_APARTMENTTHREADED = 2
 CLSCTX_ALL = 23
 USB_PORT = 8099
+CF_DIB = 8
+GMEM_MOVEABLE = 0x0002
 ES_CONTINUOUS = 0x80000000
 ES_DISPLAY_REQUIRED = 0x00000002
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -441,6 +444,190 @@ def _capture_window(hwnd: int) -> tuple[int, int, bytes]:
             gdi32.DeleteDC(memory_dc)
     finally:
         user32.ReleaseDC(hwnd, screen_dc)
+
+
+def _make_dib(width: int, height: int, pixels: bytes) -> bytes:
+    """BGRA-кадр (сверху вниз) → CF_DIB: BITMAPINFOHEADER + bottom-up пиксели.
+
+    PrintWindow отдаёт строки сверху вниз; классический DIB в буфере — снизу
+    вверх, поэтому разворачиваем. Альфа-байт выставляем непрозрачным: часть
+    программ трактует 32-битный DIB как BGRA с альфой.
+    """
+    header = BITMAPINFOHEADER()
+    header.biSize = ctypes.sizeof(header)
+    header.biWidth = width
+    header.biHeight = height  # положительная высота = строки снизу вверх
+    header.biPlanes = 1
+    header.biBitCount = 32
+    header.biCompression = 0
+    header.biSizeImage = width * height * 4
+    stride = width * 4
+    body = bytearray(stride * height)
+    opaque = b"\xff" * width
+    for top in range(height):
+        src = pixels[top * stride:(top + 1) * stride]
+        dst = (height - 1 - top) * stride
+        body[dst:dst + stride:4] = src[0::4]
+        body[dst + 1:dst + stride:4] = src[1::4]
+        body[dst + 2:dst + stride:4] = src[2::4]
+        body[dst + 3:dst + stride:4] = opaque
+    return bytes(header) + bytes(body)
+
+
+def _set_clipboard_dib(dib: bytes) -> bool:
+    """Положить DIB в буфер обмена Windows (ctypes, без pip-зависимостей)."""
+    user32.OpenClipboard.restype = wt.BOOL
+    user32.OpenClipboard.argtypes = [wt.HWND]
+    user32.EmptyClipboard.restype = wt.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.SetClipboardData.restype = wt.HANDLE
+    user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+    user32.CloseClipboard.restype = wt.BOOL
+    user32.CloseClipboard.argtypes = []
+    kernel32.GlobalAlloc.restype = wt.HANDLE
+    kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [wt.HANDLE]
+    kernel32.GlobalUnlock.restype = wt.BOOL
+    kernel32.GlobalUnlock.argtypes = [wt.HANDLE]
+    kernel32.GlobalFree.restype = wt.HANDLE
+    kernel32.GlobalFree.argtypes = [wt.HANDLE]
+    if not user32.OpenClipboard(None):
+        return False  # буфер занят другим приложением
+    try:
+        if not user32.EmptyClipboard():
+            return False
+        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(dib))
+        if not handle:
+            return False
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            kernel32.GlobalFree(handle)
+            return False
+        try:
+            ctypes.memmove(pointer, dib, len(dib))
+        finally:
+            kernel32.GlobalUnlock(handle)
+        if user32.SetClipboardData(CF_DIB, handle):
+            return True  # владение handle перешло буферу обмена
+        kernel32.GlobalFree(handle)
+        return False
+    finally:
+        user32.CloseClipboard()
+
+
+# ---------- патч ресурсов USB-вьюера (serve-web из usb-venv) ----------
+# Файлы лежат в site-packages (gitignore) и переживут переустановку только
+# через рантайм-патч при старте USB-потока. Все патчи идемпотентны: маркер
+# в файле означает «уже применено»; отсутствующие якоря — тихий пропуск.
+
+MIRRORPAD_PATCH_MARKER = "mirrorpad-patch v1"
+
+# Пункт «не обрезать углы»: радиус canvas/оверлея = 12.5% короткой стороны —
+# заметно больше скругления реального iPad. Обнуляем только border-radius.
+_CSS_CORNERS = (
+    ("body.frame-on canvas{border-radius:var(--screen-r)}",
+     "body.frame-on canvas{border-radius:0}"),
+    ("body.frame-on #offline-overlay{border-radius:var(--screen-r);"
+     "inset:var(--bezel)}",
+     "body.frame-on #offline-overlay{border-radius:0;inset:var(--bezel)}"),
+)
+
+# Чистый вид (скрывает траи/топбар/нижний ряд) + умеренная полировка панелей.
+_CSS_APPEND = """
+/* mirrorpad-patch v1 — MirrorPad: чистый вид + полировка панелей */
+body.mp-clean{padding:0;gap:0}
+body.mp-clean #topbar,body.mp-clean .tray,body.mp-clean #bottom-row{display:none}
+body.mp-clean #stage-wrap{padding:0}
+button.btn:hover{border-color:var(--blue-deep)}
+.tray .tray-content > .btn{padding:6px 10px}
+.mp-recording.active{background:#3a2530;border-color:#b45309;color:#fbbf24}
+"""
+
+# Кнопки «Clean view» (View) и «Record» (Device) + логика. Вставляется в
+# viewer.js после инициализации canvas/log/downloadBlob (якорь ниже).
+_JS_ANCHOR = "applyTrayState('left'); applyTrayState('right');"
+
+_JS_APPEND = """
+// mirrorpad-patch v1 — MirrorPad: чистый вид + запись экрана (только видео).
+(function () {
+    const tray = document.querySelector('#left-tray .tray-content');
+    const frameBtn = document.getElementById('frame-toggle');
+    const shotBtn = document.getElementById('screenshot');
+    if (!tray || !frameBtn || !shotBtn) { log('mirrorpad: tray anchors missing'); return; }
+
+    // Чистый вид: остаётся только устройство; повтор или Esc возвращает панели.
+    const cleanBtn = document.createElement('button');
+    cleanBtn.className = 'btn';
+    cleanBtn.id = 'mp-clean-toggle';
+    cleanBtn.type = 'button';
+    cleanBtn.title = 'MirrorPad: hide all panels (press again or Esc to restore)';
+    cleanBtn.textContent = 'Clean view';
+    function setClean(on) {
+        document.body.classList.toggle('mp-clean', on);
+        cleanBtn.textContent = on ? 'Show panels' : 'Clean view';
+        cleanBtn.classList.toggle('active', on);
+        fitCanvasToViewport();
+    }
+    cleanBtn.addEventListener('click', () => {
+        setClean(!document.body.classList.contains('mp-clean'));
+    });
+    frameBtn.insertAdjacentElement('afterend', cleanBtn);
+    window.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        if (typeof helpIsOpen === 'function' && helpIsOpen()) return;
+        if (document.body.classList.contains('mp-clean')) setClean(false);
+    });
+
+    // Запись: canvas.captureStream(30) → MediaRecorder → WebM-скачивание.
+    // Только видео, без звука (аудио идёт отдельным потоком /audio.bin).
+    const recBtn = document.createElement('button');
+    recBtn.className = 'btn mp-recording';
+    recBtn.id = 'mp-record';
+    recBtn.type = 'button';
+    recBtn.title = 'MirrorPad: record the screen as WebM (video only, no audio)';
+    recBtn.textContent = 'Record';
+    shotBtn.insertAdjacentElement('afterend', recBtn);
+    let recorder = null;
+    let chunks = [];
+    recBtn.addEventListener('click', () => {
+        if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+        if (typeof canvas.captureStream !== 'function'
+                || typeof MediaRecorder === 'undefined') {
+            log('record: unsupported in this browser');
+            return;
+        }
+        const types = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8',
+                       'video/webm'];
+        const mimeType = types.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+        try {
+            const stream = canvas.captureStream(30);
+            chunks = [];
+            recorder = mimeType ? new MediaRecorder(stream, { mimeType })
+                                : new MediaRecorder(stream);
+            recorder.ondataavailable = (e) => {
+                if (e.data && e.data.size) chunks.push(e.data);
+            };
+            recorder.onstop = () => {
+                recorder = null;
+                recBtn.textContent = 'Record';
+                recBtn.classList.remove('active');
+                if (!chunks.length) { log('record: empty recording'); return; }
+                downloadBlob(new Blob(chunks, { type: mimeType || 'video/webm' }),
+                             `ipad-${tsStamp()}.webm`);
+                log('saved recording');
+            };
+            recorder.start(1000);
+            recBtn.textContent = 'Stop';
+            recBtn.classList.add('active');
+            log('recording started');
+        } catch (e) {
+            recorder = null;
+            log('record err: ' + e.message);
+        }
+    });
+})();
+"""
 
 
 def _create_audio_endpoint_volume() -> int:
@@ -891,24 +1078,37 @@ class MirrorPad:
         self._duck_original_volume: float | None = None
         self._duck_endpoint = 0
         self._duck_error_logged = False
+        self._loading_settings = False
+        self.session_start: float | None = None
 
         root.title(APP_TITLE)
         root.resizable(False, False)
         root.configure(bg="#f3f4f6")
         root.protocol("WM_DELETE_WINDOW", self.quit)
+        # Иконка окна и таскбара; в frozen-режиме BASE — папка exe, где
+        # build-скрипт кладёт mirrorpad.ico рядом. Отсутствует — молча пропускаем.
+        try:
+            root.iconbitmap(str(BASE / "mirrorpad.ico"))
+        except Exception:
+            pass
 
         self._build_ui()
         self._sync_widgets()
         self._start()
 
         self.root.after(300, self._poll)
+        self.root.after(1000, self._tick_timer)
         self._log_event("Панель запущена")
 
     # ---------- интерфейс ----------
 
     def _build_ui(self) -> None:
+        title = tk.Label(self.root, text="MirrorPad", bg="#f3f4f6",
+                         fg="#111827", font=("Segoe UI", 12, "bold"))
+        title.pack(anchor="w", padx=18, pady=(12, 0))
+
         header = tk.Frame(self.root, bg="#f3f4f6")
-        header.pack(fill="x", padx=18, pady=(14, 2))
+        header.pack(fill="x", padx=18, pady=(2, 2))
         self.dot = tk.Canvas(header, width=14, height=14, bg="#f3f4f6",
                              highlightthickness=0)
         self.dot.pack(side="left")
@@ -918,6 +1118,10 @@ class MirrorPad:
         self.status = tk.Label(header, text="запуск…", bg="#f3f4f6",
                                fg="#111827", font=("Segoe UI", 10, "bold"))
         self.status.pack(side="left")
+        # Таймер сессии: прошедшее время трансляции, пусто без трансляции.
+        self.timer_label = tk.Label(header, text="", bg="#f3f4f6",
+                                    fg="#6b7280", font=("Segoe UI", 10))
+        self.timer_label.pack(side="right")
 
         self.hint = tk.Label(
             self.root, bg="#f3f4f6", fg="#4b5563", justify="left", anchor="w",
@@ -958,20 +1162,20 @@ class MirrorPad:
         self.cb_res = ttk.Combobox(grid, state="readonly", width=30,
                                    values=[r[0] for r in RESOLUTIONS])
         self.cb_res.grid(row=0, column=1, sticky="w", pady=2)
-        self.cb_res.bind("<<ComboboxSelected>>", lambda _e: self._update_note())
+        self.cb_res.bind("<<ComboboxSelected>>", self._on_setting_changed)
 
         label(1, "Кадры в секунду")
         self.cb_fps = ttk.Combobox(grid, state="readonly", width=8,
                                    values=FPS_CHOICES)
         self.cb_fps.grid(row=1, column=1, sticky="w", pady=2)
-        self.cb_fps.bind("<<ComboboxSelected>>", lambda _e: self._update_note())
+        self.cb_fps.bind("<<ComboboxSelected>>", self._on_setting_changed)
 
         label(2, "Подключение")
         self.cb_mode = ttk.Combobox(
             grid, state="readonly", width=30,
             values=["Wi-Fi (AirPlay)", "USB-кабель (Developer Mode)"])
         self.cb_mode.grid(row=2, column=1, sticky="w", pady=2)
-        self.cb_mode.bind("<<ComboboxSelected>>", lambda _e: self._update_note())
+        self.cb_mode.bind("<<ComboboxSelected>>", self._on_setting_changed)
 
         label(3, "Монитор")
         self.monitor_options = ["Авто — ближайший"] + [
@@ -979,6 +1183,7 @@ class MirrorPad:
         self.cb_monitor = ttk.Combobox(grid, state="readonly", width=30,
                                        values=self.monitor_options)
         self.cb_monitor.grid(row=3, column=1, sticky="w", pady=2)
+        self.cb_monitor.bind("<<ComboboxSelected>>", self._on_setting_changed)
 
         label(4, "Аудиоустройство")
         audio_devices = render_devices()
@@ -988,14 +1193,18 @@ class MirrorPad:
         self.cb_audio = ttk.Combobox(grid, state="readonly", width=30,
                                      values=self._audio_device_names)
         self.cb_audio.grid(row=4, column=1, sticky="w", pady=2)
+        self.cb_audio.bind("<<ComboboxSelected>>", self._on_setting_changed)
 
         self.var_h265 = tk.BooleanVar()
         self.var_audio = tk.BooleanVar()
         self.var_full = tk.BooleanVar()
         self.var_lowlat = tk.BooleanVar()
         self.var_ducking = tk.BooleanVar()
-        self.var_h265.trace_add("write", lambda *_: self._update_note())
-        self.var_full.trace_add("write", lambda *_: self._update_note())
+        self.var_h265.trace_add("write", lambda *_: self._on_setting_changed())
+        self.var_audio.trace_add("write", lambda *_: self._on_setting_changed())
+        self.var_full.trace_add("write", lambda *_: self._on_setting_changed())
+        self.var_lowlat.trace_add("write", lambda *_: self._on_setting_changed())
+        self.var_ducking.trace_add("write", lambda *_: self._on_setting_changed())
         checks = tk.Frame(grid, bg="#f3f4f6")
         checks.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
         ttk.Checkbutton(checks, text="H.265 (лучше картинка при том же битрейте)",
@@ -1017,53 +1226,79 @@ class MirrorPad:
                              font=("Segoe UI", 8), justify="left", wraplength=400)
         self.note.pack(fill="x", padx=12, pady=(0, 6))
 
+        # Два ряда: сверху действия с трансляцией, снизу сервисные кнопки.
         buttons = tk.Frame(self.root, bg="#f3f4f6")
-        buttons.pack(fill="x", padx=18, pady=12)
-        self.btn_show = ttk.Button(buttons, text="Показать окно",
+        buttons.pack(fill="x", padx=18, pady=(10, 12))
+        actions = tk.Frame(buttons, bg="#f3f4f6")
+        actions.pack(fill="x")
+        service = tk.Frame(buttons, bg="#f3f4f6")
+        service.pack(fill="x", pady=(8, 0))
+        self.btn_show = ttk.Button(actions, text="Показать окно",
                                    command=self.show_video, state="disabled")
         self.btn_show.pack(side="left")
-        self.btn_screenshot = ttk.Button(buttons, text="Снимок",
+        self.btn_screenshot = ttk.Button(actions, text="Снимок",
                                          command=self._screenshot,
                                          state="disabled")
         self.btn_screenshot.pack(side="left", padx=(8, 0))
-        self.btn_window = ttk.Button(buttons, text="Режим окна",
+        self.btn_copy = ttk.Button(actions, text="Скриншот в буфер",
+                                   command=self._copy_screenshot,
+                                   state="disabled")
+        self.btn_copy.pack(side="left", padx=(8, 0))
+        self.btn_window = ttk.Button(actions, text="Режим окна",
                                      command=self.toggle_window_mode,
                                      state="disabled")
         self.btn_window.pack(side="left", padx=(8, 0))
-        self.btn_freeze = ttk.Button(buttons, text="Заморозить",
+        self.btn_freeze = ttk.Button(actions, text="Заморозить",
                                      command=self._toggle_freeze,
                                      state="disabled")
         self.btn_freeze.pack(side="left", padx=(8, 0))
-        self.btn_apply = ttk.Button(buttons, text="Применить",
+        self.btn_apply = ttk.Button(service, text="Применить",
                                     command=self.apply_settings)
-        self.btn_apply.pack(side="left", padx=8)
+        self.btn_apply.pack(side="left")
         self.var_autostart = tk.BooleanVar(value=autostart_enabled())
-        ttk.Checkbutton(buttons, text="Автозапуск с Windows",
+        ttk.Checkbutton(service, text="Автозапуск с Windows",
                         variable=self.var_autostart,
                         command=self._toggle_autostart).pack(side="left",
-                                                             padx=8)
-        ttk.Button(buttons, text="Журнал",
+                                                             padx=(14, 0))
+        ttk.Button(service, text="Журнал",
                    command=self._toggle_log_window).pack(side="left", padx=8)
-        ttk.Button(buttons, text="Выход", command=self.quit).pack(side="right")
+        ttk.Button(service, text="Выход",
+                   command=self.quit).pack(side="right")
 
     def _sync_widgets(self) -> None:
-        s = self.settings
-        self.cb_res.current(max(0, min(s["resolution"], len(RESOLUTIONS) - 1)))
-        self.cb_fps.set(str(s["fps"]) if str(s["fps"]) in FPS_CHOICES else "60")
-        self.cb_mode.current(1 if s["mode"] == "usb" else 0)
-        self.cb_monitor.current(max(0, min(int(s["monitor"]),
-                                           len(self.monitor_options) - 1)))
-        audio_id = str(s.get("audio_device", ""))
-        self.cb_audio.current(
-            self._audio_device_ids.index(audio_id)
-            if audio_id in self._audio_device_ids else 0)
-        self.var_h265.set(bool(s["h265"]))
-        self.var_audio.set(bool(s["audio"]))
-        self.var_full.set(bool(s["fullscreen"]))
-        self.var_lowlat.set(bool(s["low_latency"]))
-        self.var_ducking.set(bool(s["ducking"]))
+        # Программная установка значений не должна запускать авто-применение.
+        self._loading_settings = True
+        try:
+            s = self.settings
+            self.cb_res.current(max(0, min(s["resolution"], len(RESOLUTIONS) - 1)))
+            self.cb_fps.set(str(s["fps"]) if str(s["fps"]) in FPS_CHOICES else "60")
+            self.cb_mode.current(1 if s["mode"] == "usb" else 0)
+            self.cb_monitor.current(max(0, min(int(s["monitor"]),
+                                               len(self.monitor_options) - 1)))
+            audio_id = str(s.get("audio_device", ""))
+            self.cb_audio.current(
+                self._audio_device_ids.index(audio_id)
+                if audio_id in self._audio_device_ids else 0)
+            self.var_h265.set(bool(s["h265"]))
+            self.var_audio.set(bool(s["audio"]))
+            self.var_full.set(bool(s["fullscreen"]))
+            self.var_lowlat.set(bool(s["low_latency"]))
+            self.var_ducking.set(bool(s["ducking"]))
+        finally:
+            self._loading_settings = False
         self._sync_window_button()
         self._update_note()
+
+    def _on_setting_changed(self, _event=None) -> None:
+        """Изменение виджета пользователем: подсказки + мгновенное применение."""
+        self._update_note()
+        self._on_setting_change()
+
+    def _on_setting_change(self) -> None:
+        """Сохранить settings.json и применить изменение сразу (без кнопки)."""
+        if self._loading_settings:
+            return
+        self.apply_settings()
 
     def _collect_widgets(self) -> dict:
         return {
@@ -1129,6 +1364,25 @@ class MirrorPad:
             return
         self._set_status(f"снимок сохранён: {name}", "#16a34a")
         self._log_event(f"Скриншот сохранён: {name}")
+
+    def _copy_screenshot(self) -> None:
+        """Кадр видео-окна в буфер обмена Windows (CF_DIB, без pip-зависимостей)."""
+        if (self.video_hwnd is None
+                or not user32.IsWindow(self.video_hwnd)):
+            self._set_status("скриншот в буфер недоступен — нет трансляции",
+                             "#f59e0b")
+            return
+        try:
+            width, height, pixels = _capture_window(self.video_hwnd)
+            dib = _make_dib(width, height, pixels)
+        except (OSError, ValueError) as exc:
+            self._set_status(f"скриншот не скопирован: {exc}", "#dc2626")
+            return
+        if not _set_clipboard_dib(dib):
+            self._set_status("буфер обмена занят — повторите позже", "#dc2626")
+            return
+        self._set_status("скриншот в буфере обмена", "#16a34a")
+        self._log_event("Скриншот скопирован в буфер обмена")
 
     def _toggle_freeze(self) -> None:
         if self.frozen:
@@ -1370,6 +1624,48 @@ class MirrorPad:
             self._set_status("не найден браузер", "#dc2626")
             self.note.configure(text="Для USB-режима нужен Chrome или Edge.")
             return
+        # На iPadOS 17+ без смонтированного DDI serve-web падает с ошибкой
+        # «does not offer the com.apple.coredisplay.displayservice service».
+        # Монтируем образ в фоне (первая попытка часто обрывает туннель —
+        # при провале делаем один повтор), UI не блокируем.
+        self._set_status("монтирую Developer Disk Image…", "#f59e0b")
+        threading.Thread(target=self._mount_ddi_worker, daemon=True).start()
+
+    def _mount_ddi_worker(self) -> None:
+        """Фоновый поток: auto-mount DDI, при провале — один повтор."""
+        result = None
+        for attempt in (1, 2):
+            try:
+                result = subprocess.run(
+                    [str(USB_PYTHON), "-m", "pymobiledevice3",
+                     "mounter", "auto-mount"],
+                    cwd=str(BASE), capture_output=True, timeout=180,
+                    creationflags=CREATE_NO_WINDOW)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self.root.after(0, lambda e=exc: self._ddi_failed(str(e)))
+                return
+            if result.returncode == 0:
+                # Образ мог быть смонтирован ранее — auto-mount тогда
+                # отрабатывает быстро с кодом 0, это не ошибка.
+                self.root.after(0, self._launch_usb_stream)
+                return
+            if attempt == 1:
+                time.sleep(2.0)
+        output = ((result.stdout or b"") + (result.stderr or b"")).decode(
+            "utf-8", errors="replace")
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        error = lines[-1] if lines else "pymobiledevice3 mounter auto-mount"
+        self.root.after(0, lambda: self._ddi_failed(error))
+
+    def _ddi_failed(self, error: str) -> None:
+        self._set_status("не удалось примонтировать Developer Disk Image",
+                         "#dc2626")
+        self.note.configure(text=error[:400])
+        self._log_event(f"Монтирование DDI не удалось: {error}")
+
+    def _launch_usb_stream(self) -> None:
+        """Запуск serve-web после успешного монтирования DDI (вызывается в UI-потоке)."""
+        self._patch_usb_viewer()
         self._set_status("запуск USB-потока…", "#f59e0b")
         log = open(self.usb_log, "w", encoding="utf-8", errors="replace")
         self.usb_proc = subprocess.Popen(
@@ -1379,7 +1675,71 @@ class MirrorPad:
             cwd=str(BASE), creationflags=CREATE_NO_WINDOW,
             stdout=log, stderr=subprocess.STDOUT)
         self._log_event("USB-поток запущен")
+        self.session_start = time.monotonic()
         self.root.after(2500, self._open_usb_view)
+
+    def _viewer_resource(self, name: str) -> Path:
+        """Путь к ресурсу serve-web от USB_PYTHON — работает в любом окружении."""
+        return (USB_PYTHON.parent.parent / "Lib" / "site-packages"
+                / "pymobiledevice3" / "resources" / "serve_web" / name)
+
+    def _patch_usb_viewer(self) -> None:
+        """Пропатчить ресурсы serve-web в usb-venv под MirrorPad.
+
+        Файлы лежат в site-packages (gitignore) и переживут переустановку
+        только через рантайм-патч. Идемпотентно (маркер в файле), при
+        отсутствующих якорях — тихий пропуск конкретного патча с записью
+        в журнал; USB-режим должен работать в любом случае.
+        """
+        self._patch_viewer_css()
+        self._patch_viewer_js()
+
+    def _patch_viewer_css(self) -> None:
+        path = self._viewer_resource("viewer.css")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            self._log_event(f"Патч viewer.css пропущен: {exc}")
+            return
+        changed = False
+        corners_found = False
+        for old, new in _CSS_CORNERS:
+            if old in text:
+                text = text.replace(old, new)
+                corners_found = True
+                changed = True
+        if MIRRORPAD_PATCH_MARKER not in text:
+            if not corners_found:
+                self._log_event("Патч viewer.css: правила скругления углов "
+                                "не найдены (другая версия serve-web) — пропущено")
+            text += _CSS_APPEND
+            changed = True
+        if changed:
+            try:
+                path.write_text(text, encoding="utf-8")
+                self._log_event("viewer.css пропатчен (углы + чистый вид)")
+            except OSError as exc:
+                self._log_event(f"Патч viewer.css не записан: {exc}")
+
+    def _patch_viewer_js(self) -> None:
+        path = self._viewer_resource("viewer.js")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            self._log_event(f"Патч viewer.js пропущен: {exc}")
+            return
+        if MIRRORPAD_PATCH_MARKER in text:
+            return  # уже применено
+        if _JS_ANCHOR not in text:
+            self._log_event("Патч viewer.js: якорь не найден (другая версия "
+                            "serve-web) — пропущено")
+            return
+        text = text.replace(_JS_ANCHOR, _JS_APPEND + "\n" + _JS_ANCHOR, 1)
+        try:
+            path.write_text(text, encoding="utf-8")
+            self._log_event("viewer.js пропатчен (чистый вид + запись экрана)")
+        except OSError as exc:
+            self._log_event(f"Патч viewer.js не записан: {exc}")
 
     def _open_usb_view(self) -> None:
         if self.usb_proc is None or self.usb_proc.poll() is not None:
@@ -1464,6 +1824,7 @@ class MirrorPad:
         self._restarting = True
         self.video_hwnd = None
         self.display_done = False
+        self.session_start = None
         self.engine_failures = 0
         self.respawn_at = 0.0
         self._engine_seen_alive = False
@@ -1471,6 +1832,7 @@ class MirrorPad:
         self._restore_panel()
         self.btn_show.configure(state="disabled")
         self.btn_screenshot.configure(state="disabled")
+        self.btn_copy.configure(state="disabled")
         self.btn_freeze.configure(state="disabled")
         self._set_status("перезапуск…", "#f59e0b")
         self._stop_all()
@@ -1639,6 +2001,19 @@ class MirrorPad:
 
     # ---------- цикл ----------
 
+    def _tick_timer(self) -> None:
+        """Таймер сессии: прошедшее время трансляции, обновление раз в секунду."""
+        if self.session_start is not None:
+            seconds = int(time.monotonic() - self.session_start)
+            hours, rest = divmod(seconds, 3600)
+            minutes, secs = divmod(rest, 60)
+            text = (f"{hours:02d}:{minutes:02d}:{secs:02d}" if hours
+                    else f"{minutes:02d}:{secs:02d}")
+            self.timer_label.configure(text=text)
+        else:
+            self.timer_label.configure(text="")
+        self.root.after(1000, self._tick_timer)
+
     def _poll(self) -> None:
         try:
             if self._hotkey_pressed(VK_M):
@@ -1684,10 +2059,12 @@ class MirrorPad:
             self._engine_seen_alive = False
             self.video_hwnd = None
             self.display_done = False
+            self.session_start = None
             self._unfreeze()
             self._duck_off()
             self.btn_show.configure(state="disabled")
             self.btn_screenshot.configure(state="disabled")
+            self.btn_copy.configure(state="disabled")
             self.btn_freeze.configure(state="disabled")
             self._restore_panel()
             self._set_sleep_allowed(False)
@@ -1707,9 +2084,12 @@ class MirrorPad:
         self.video_hwnd = hwnd
         if hwnd:
             self._set_sleep_allowed(True)
+            if self.session_start is None:
+                self.session_start = time.monotonic()
             self._set_status("iPad подключён — идёт трансляция", "#16a34a")
             self.btn_show.configure(state="normal")
             self.btn_screenshot.configure(state="normal")
+            self.btn_copy.configure(state="normal")
             self.btn_window.configure(state="normal")
             self.btn_freeze.configure(state="normal")
             if not self.display_done:
@@ -1732,10 +2112,12 @@ class MirrorPad:
                 self._log_event("iPad отключён")
             self._set_sleep_allowed(False)
             self.display_done = False
+            self.session_start = None
             self._unfreeze()
             self._duck_off()
             self.btn_show.configure(state="disabled")
             self.btn_screenshot.configure(state="disabled")
+            self.btn_copy.configure(state="disabled")
             self.btn_window.configure(state="disabled")
             self.btn_freeze.configure(state="disabled")
             self._restore_panel()
@@ -1744,8 +2126,10 @@ class MirrorPad:
     def _update_usb(self) -> None:
         if self.usb_proc is None or self.usb_proc.poll() is not None:
             self._set_sleep_allowed(False)
+            self.session_start = None
             self.btn_show.configure(state="disabled")
             self.btn_screenshot.configure(state="disabled")
+            self.btn_copy.configure(state="disabled")
             self.btn_freeze.configure(state="disabled")
             self._set_status("USB-поток завершился", "#dc2626")
             if self.usb_proc is not None:
@@ -1756,6 +2140,7 @@ class MirrorPad:
         self._set_sleep_allowed(True)
         self.btn_show.configure(state="normal")
         self.btn_screenshot.configure(state="disabled")
+        self.btn_copy.configure(state="disabled")
         self.btn_freeze.configure(state="disabled")
         if self.usb_browser is None or self.usb_browser.poll() is not None:
             self._set_status("USB-поток готов — нажмите «Показать окно»", "#f59e0b")

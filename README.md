@@ -68,8 +68,9 @@ usb-venv\Scripts\pip install pymobiledevice3
 
 ### 3. Start mirroring
 
-In the MirrorPad panel select **USB** connection mode and press **Apply**. The panel then:
+In the MirrorPad panel select **USB** connection mode — the stream starts automatically (settings apply as soon as you change them). The panel then:
 
+- automatically mounts the Developer Disk Image (`pymobiledevice3 mounter auto-mount`) — on iPadOS 17+ serve-web won't start without it;
 - runs `usb-venv\Scripts\python.exe -m pymobiledevice3 --reconnect developer core-device display serve-web --http-port 8099` (output goes to `usb-mode.log`);
 - after a short delay opens Chrome or Edge in app mode at `http://127.0.0.1:8099/` in a fullscreen window — that window is your mirrored iPad screen.
 
@@ -88,6 +89,7 @@ Notes:
   ```
 
   If the device is not listed, reinstall the Apple Devices app (or iTunes) to refresh the USB drivers, then reconnect the cable and re-tap "Trust".
+- MirrorPad automatically mounts the Developer Disk Image before starting the USB stream; if mounting fails, the panel shows the error — reconnect the cable and try again.
 - If the browser window never opens, look at `usb-mode.log` — usually a pairing/Developer Mode issue.
 
 ## Hotkeys
@@ -102,7 +104,7 @@ Note: `Ctrl+Alt+W` is ignored while the picture is frozen (`Ctrl+Alt+P`) — unf
 
 ## Settings
 
-Stored in `settings.json` next to `MirrorPad.exe`; changed from the panel, and "Apply" restarts the receiver when stream parameters change.
+Stored in `settings.json` next to `MirrorPad.exe`; changed from the panel and applied immediately when you change them (stream parameters restart the receiver). The "Apply" button is kept for manual re-application.
 
 | Setting | What it does |
 |---|---|
