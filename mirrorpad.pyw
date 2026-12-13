@@ -521,7 +521,9 @@ def _set_clipboard_dib(dib: bytes) -> bool:
 # через рантайм-патч при старте USB-потока. Все патчи идемпотентны: маркер
 # в файле означает «уже применено»; отсутствующие якоря — тихий пропуск.
 
-MIRRORPAD_PATCH_MARKER = "mirrorpad-patch v1"
+MIRRORPAD_PATCH_MARKER = "mirrorpad-patch v2"
+# Старый маркер: файлы с v1-патчем вычищаем и накладываем v2 заново.
+MIRRORPAD_OLD_MARKER = "mirrorpad-patch v1"
 
 # Пункт «не обрезать углы»: радиус canvas/оверлея = 12.5% короткой стороны —
 # заметно больше скругления реального iPad. Обнуляем только border-radius.
@@ -535,7 +537,7 @@ _CSS_CORNERS = (
 
 # Чистый вид (скрывает траи/топбар/нижний ряд) + умеренная полировка панелей.
 _CSS_APPEND = """
-/* mirrorpad-patch v1 — MirrorPad: чистый вид + полировка панелей */
+/* mirrorpad-patch v2 — MirrorPad: чистый вид + полировка панелей */
 body.mp-clean{padding:0;gap:0}
 body.mp-clean #topbar,body.mp-clean .tray,body.mp-clean #bottom-row{display:none}
 body.mp-clean #stage-wrap{padding:0}
@@ -549,7 +551,7 @@ button.btn:hover{border-color:var(--blue-deep)}
 _JS_ANCHOR = "applyTrayState('left'); applyTrayState('right');"
 
 _JS_APPEND = """
-// mirrorpad-patch v1 — MirrorPad: чистый вид + запись экрана (только видео).
+// mirrorpad-patch v2 — MirrorPad: чистый вид + запись экрана (только видео).
 (function () {
     const tray = document.querySelector('#left-tray .tray-content');
     const frameBtn = document.getElementById('frame-toggle');
@@ -591,7 +593,17 @@ _JS_APPEND = """
     let recorder = null;
     let chunks = [];
     recBtn.addEventListener('click', () => {
-        if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+        if (recorder && recorder.state === 'recording') {
+            // Ссылку обнуляем и кнопку возвращаем СРАЗУ, до onstop: иначе
+            // повторный клик до асинхронного onstop создал бы второй
+            // рекордер, а onstop первого потерял бы ссылку на новый.
+            const r = recorder;
+            recorder = null;
+            recBtn.textContent = 'Record';
+            recBtn.classList.remove('active');
+            r.stop();
+            return;
+        }
         if (typeof canvas.captureStream !== 'function'
                 || typeof MediaRecorder === 'undefined') {
             log('record: unsupported in this browser');
@@ -609,9 +621,7 @@ _JS_APPEND = """
                 if (e.data && e.data.size) chunks.push(e.data);
             };
             recorder.onstop = () => {
-                recorder = null;
-                recBtn.textContent = 'Record';
-                recBtn.classList.remove('active');
+                // recorder уже обнулён в stop-ветке клика — здесь только скачивание.
                 if (!chunks.length) { log('record: empty recording'); return; }
                 downloadBlob(new Blob(chunks, { type: mimeType || 'video/webm' }),
                              `ipad-${tsStamp()}.webm`);
@@ -1080,6 +1090,10 @@ class MirrorPad:
         self._duck_error_logged = False
         self._loading_settings = False
         self.session_start: float | None = None
+        # USB-монтирование: флаг «идёт worker» + счётчик поколений для отбрасывания
+        # устаревших колбэков после перезапуска/остановки потока.
+        self._usb_mounting = False
+        self._usb_gen = 0
 
         root.title(APP_TITLE)
         root.resizable(False, False)
@@ -1628,11 +1642,15 @@ class MirrorPad:
         # «does not offer the com.apple.coredisplay.displayservice service».
         # Монтируем образ в фоне (первая попытка часто обрывает туннель —
         # при провале делаем один повтор), UI не блокируем.
+        # Новый поколения: отложенные колбэки старого worker'а отбрасываются.
+        self._usb_gen += 1
+        self._usb_mounting = True
         self._set_status("монтирую Developer Disk Image…", "#f59e0b")
         threading.Thread(target=self._mount_ddi_worker, daemon=True).start()
 
     def _mount_ddi_worker(self) -> None:
         """Фоновый поток: auto-mount DDI, при провале — один повтор."""
+        gen = self._usb_gen
         result = None
         for attempt in (1, 2):
             try:
@@ -1642,12 +1660,12 @@ class MirrorPad:
                     cwd=str(BASE), capture_output=True, timeout=180,
                     creationflags=CREATE_NO_WINDOW)
             except (OSError, subprocess.TimeoutExpired) as exc:
-                self.root.after(0, lambda e=exc: self._ddi_failed(str(e)))
+                self.root.after(0, lambda g=gen, e=exc: self._ddi_failed(g, str(e)))
                 return
             if result.returncode == 0:
                 # Образ мог быть смонтирован ранее — auto-mount тогда
                 # отрабатывает быстро с кодом 0, это не ошибка.
-                self.root.after(0, self._launch_usb_stream)
+                self.root.after(0, lambda g=gen: self._finish_ddi_mount(g))
                 return
             if attempt == 1:
                 time.sleep(2.0)
@@ -1655,9 +1673,19 @@ class MirrorPad:
             "utf-8", errors="replace")
         lines = [line.strip() for line in output.splitlines() if line.strip()]
         error = lines[-1] if lines else "pymobiledevice3 mounter auto-mount"
-        self.root.after(0, lambda: self._ddi_failed(error))
+        self.root.after(0, lambda g=gen: self._ddi_failed(g, error))
 
-    def _ddi_failed(self, error: str) -> None:
+    def _finish_ddi_mount(self, gen: int) -> None:
+        """Успех монтирования в UI-потоке; устаревший worker — тихо выходим."""
+        if gen != self._usb_gen:
+            return
+        self._launch_usb_stream()
+
+    def _ddi_failed(self, gen: int, error: str) -> None:
+        """Провал монтирования в UI-потоке; устаревший worker — тихо выходим."""
+        if gen != self._usb_gen:
+            return
+        self._usb_mounting = False
         self._set_status("не удалось примонтировать Developer Disk Image",
                          "#dc2626")
         self.note.configure(text=error[:400])
@@ -1665,6 +1693,9 @@ class MirrorPad:
 
     def _launch_usb_stream(self) -> None:
         """Запуск serve-web после успешного монтирования DDI (вызывается в UI-потоке)."""
+        if self.usb_proc is not None and self.usb_proc.poll() is None:
+            return  # поток уже жив — второй Popen не нужен
+        self._usb_mounting = False
         self._patch_usb_viewer()
         self._set_status("запуск USB-потока…", "#f59e0b")
         log = open(self.usb_log, "w", encoding="utf-8", errors="replace")
@@ -1701,6 +1732,10 @@ class MirrorPad:
         except (OSError, UnicodeError) as exc:
             self._log_event(f"Патч viewer.css пропущен: {exc}")
             return
+        # Старый v1-блок дорисовывался в конец файла — срезаем до него.
+        old_at = text.find(MIRRORPAD_OLD_MARKER)
+        if old_at != -1:
+            text = text[:old_at].rstrip() + "\n"
         changed = False
         corners_found = False
         for old, new in _CSS_CORNERS:
@@ -1708,6 +1743,8 @@ class MirrorPad:
                 text = text.replace(old, new)
                 corners_found = True
                 changed = True
+            elif new in text:
+                corners_found = True  # уже применено раньше — это не ошибка
         if MIRRORPAD_PATCH_MARKER not in text:
             if not corners_found:
                 self._log_event("Патч viewer.css: правила скругления углов "
@@ -1730,6 +1767,12 @@ class MirrorPad:
             return
         if MIRRORPAD_PATCH_MARKER in text:
             return  # уже применено
+        # Старый v1-блок стоял прямо перед якорем — вырезаем его целиком.
+        old_at = text.find("// " + MIRRORPAD_OLD_MARKER)
+        if old_at != -1:
+            anchor_at = text.find(_JS_ANCHOR, old_at)
+            if anchor_at != -1:
+                text = text[:old_at] + text[anchor_at:]
         if _JS_ANCHOR not in text:
             self._log_event("Патч viewer.js: якорь не найден (другая версия "
                             "serve-web) — пропущено")
@@ -1764,6 +1807,10 @@ class MirrorPad:
         self._unfreeze()
         self._duck_off()
         stop_engine()
+        # Новое поколение: отложенные колбэки старого DDI-worker'а отбрасываются,
+        # иначе его root.after мог запустить serve-web поверх нового цикла.
+        self._usb_gen += 1
+        self._usb_mounting = False
         if self.usb_proc and self.usb_proc.poll() is None:
             kill([self.usb_proc.pid] + [p for p, _ in processes_from(USB_PYTHON.parent.parent)])
         if self.usb_browser and self.usb_browser.poll() is None:
@@ -1787,6 +1834,13 @@ class MirrorPad:
             self._restart()
             return
         if new == old:
+            # «Применить» без изменений: повторяем запуск USB-потока, если он
+            # не жив и монтирование DDI не идёт (README обещает повтор после
+            # ошибки монтирования). Режим уже usb, настройки не меняются —
+            # каскада с авто-применением нет.
+            if (self.settings["mode"] == "usb" and self.usb_proc is None
+                    and not self._usb_mounting):
+                self._start_usb()
             return
         # audio_device — не стрим-ключ приёмника: применяется live через
         # IPolicyConfig без рестарта.
