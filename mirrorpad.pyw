@@ -44,6 +44,8 @@ GWL_STYLE = -16
 GA_ROOT = 2
 WS_CAPTION = 0x00C00000
 WS_THICKFRAME = 0x00040000
+WS_MAXIMIZEBOX = 0x00010000
+WS_MAXIMIZE = 0x02000000
 MONITOR_DEFAULTTONEAREST = 2
 HWND_TOPMOST = ctypes.c_void_p(-1)
 HWND_NOTOPMOST = ctypes.c_void_p(-2)
@@ -71,9 +73,6 @@ VT_LPWSTR = 31
 # PKEY_Device_FriendlyName (functiondiscoverykeys_devpkey.h) — дружественное имя устройства.
 PKEY_DEVICE_FRIENDLY_NAME = "a45c254e-df1c-4efd-8020-67d146a850e0"
 PKEY_DEVICE_FRIENDLY_NAME_PID = 14
-# Мульти-режим приёмника (экспериментальный): arguments.txt один на все экземпляры.
-MULTI_INSTANCE_MAX = 3
-MULTI_INSTANCE_LAUNCH_DELAY = 1.5
 
 
 def base_dir() -> Path:
@@ -108,7 +107,6 @@ DEFAULT_SETTINGS = {
     "monitor": 0,
     "ducking": False,
     "audio_device": "",
-    "multi_instances": 1,
 }
 
 # Пресеты одним кликом: режим подключения (mode) намеренно не трогаем.
@@ -130,6 +128,7 @@ kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
 kernel32.SetThreadExecutionState.restype = wt.DWORD
 kernel32.SetThreadExecutionState.argtypes = [ctypes.c_uint]
+user32.ShowWindow.restype = wt.BOOL
 user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 user32.IsWindow.argtypes = [wt.HWND]
 user32.SetForegroundWindow.argtypes = [wt.HWND]
@@ -706,7 +705,11 @@ def set_fullscreen(hwnd: int, on: bool, monitor_index: int = 0) -> None:
     if on:
         style &= ~WS_CAPTION & ~WS_THICKFRAME
     else:
+        # Окно приёмника может приходить развёрнутым (WS_MAXIMIZE) — без снятия
+        # флага maximize и SW_RESTORE SetWindowPos с меньшим размером
+        # игнорируется, и окно остаётся на весь экран.
         style |= WS_CAPTION | WS_THICKFRAME
+        style &= ~(WS_MAXIMIZE | WS_MAXIMIZEBOX)
     user32.SetWindowLongPtrW(hwnd, GWL_STYLE, style)
 
     info = MONITORINFO()
@@ -730,6 +733,8 @@ def set_fullscreen(hwnd: int, on: bool, monitor_index: int = 0) -> None:
                             SWP_FRAMECHANGED | SWP_SHOWWINDOW)
         return
 
+    # Снимаем maximize до смены размеров, иначе окно вернётся в развёрнутый вид.
+    user32.ShowWindow(hwnd, SW_RESTORE)
     width = int((area.right - area.left) * 0.66)
     height = width * 3 // 4
     max_height = int((area.bottom - area.top) * 0.85)
@@ -805,12 +810,10 @@ def arguments_file() -> Path:
     return Path(os.environ.get("APPDATA", "")) / "leapbtw" / "uxplay-windows" / "arguments.txt"
 
 
-def engine_arguments(settings: dict, instance: int = 0) -> str:
+def engine_arguments(settings: dict) -> str:
     _, width, height = RESOLUTIONS[settings["resolution"]]
     fps = int(settings["fps"])
-    # instance > 0 — мульти-режим: уникальное имя сервера для каждого экземпляра,
-    # чтобы iPad не путал приёмники.
-    name = socket.gethostname() if instance <= 0 else f"MirrorPad-{instance}"
+    name = socket.gethostname()
     parts = ["-n", name, "-nh",
              "-s", f"{width}x{height}@{fps}", "-fps", str(fps)]
     if settings["h265"]:
@@ -822,11 +825,11 @@ def engine_arguments(settings: dict, instance: int = 0) -> str:
     return " ".join(parts)
 
 
-def write_arguments(settings: dict, instance: int = 0) -> None:
+def write_arguments(settings: dict) -> None:
     path = arguments_file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(engine_arguments(settings, instance) + "\n",
+        path.write_text(engine_arguments(settings) + "\n",
                         encoding="utf-8")
     except OSError:
         pass
@@ -870,7 +873,6 @@ class MirrorPad:
         self.hotkey_latch: dict[int, bool] = {}
         self.usb_proc: subprocess.Popen | None = None
         self.usb_browser: subprocess.Popen | None = None
-        self.engine_procs: list[subprocess.Popen] = []
         self.usb_log = BASE / "usb-mode.log"
         self.engine_failures = 0
         self.respawn_at = 0.0
@@ -987,12 +989,6 @@ class MirrorPad:
                                      values=self._audio_device_names)
         self.cb_audio.grid(row=4, column=1, sticky="w", pady=2)
 
-        label(5, "Экземпляров приёмника")
-        self.cb_instances = ttk.Combobox(grid, state="readonly", width=8,
-                                         values=[str(n) for n in
-                                                 range(1, MULTI_INSTANCE_MAX + 1)])
-        self.cb_instances.grid(row=5, column=1, sticky="w", pady=2)
-
         self.var_h265 = tk.BooleanVar()
         self.var_audio = tk.BooleanVar()
         self.var_full = tk.BooleanVar()
@@ -1001,7 +997,7 @@ class MirrorPad:
         self.var_h265.trace_add("write", lambda *_: self._update_note())
         self.var_full.trace_add("write", lambda *_: self._update_note())
         checks = tk.Frame(grid, bg="#f3f4f6")
-        checks.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        checks.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
         ttk.Checkbutton(checks, text="H.265 (лучше картинка при том же битрейте)",
                         variable=self.var_h265).grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(checks, text="Звук iPad", variable=self.var_audio
@@ -1061,11 +1057,6 @@ class MirrorPad:
         self.cb_audio.current(
             self._audio_device_ids.index(audio_id)
             if audio_id in self._audio_device_ids else 0)
-        try:
-            instances = int(s.get("multi_instances", 1))
-        except (TypeError, ValueError):
-            instances = 1
-        self.cb_instances.set(str(max(1, min(MULTI_INSTANCE_MAX, instances))))
         self.var_h265.set(bool(s["h265"]))
         self.var_audio.set(bool(s["audio"]))
         self.var_full.set(bool(s["fullscreen"]))
@@ -1087,8 +1078,6 @@ class MirrorPad:
             "ducking": self.var_ducking.get(),
             "audio_device": (self._audio_device_ids[self.cb_audio.current()]
                              if self.cb_audio.current() >= 0 else ""),
-            "multi_instances": max(1, min(MULTI_INSTANCE_MAX,
-                                          int(self.cb_instances.get() or 1))),
         }
 
     def _update_note(self) -> None:
@@ -1304,14 +1293,6 @@ class MirrorPad:
         except (OSError, ValueError) as exc:
             self._log_event(f"Смена аудиоустройства недоступна: {exc}")
 
-    def _multi_instances(self) -> int:
-        """Число экземпляров приёмника из настроек (с защитой от мусора)."""
-        try:
-            return max(1, min(MULTI_INSTANCE_MAX,
-                              int(self.settings.get("multi_instances", 1))))
-        except (TypeError, ValueError):
-            return 1
-
     # ---------- журнал событий ----------
 
     def _log_event(self, text: str) -> None:
@@ -1369,30 +1350,6 @@ class MirrorPad:
                                  "Папка engine должна лежать рядом с MirrorPad.")
             return
         self._apply_audio_device(str(self.settings.get("audio_device", "")))
-        instances = self._multi_instances()
-        if instances > 1:
-            # Экспериментальный мульти-режим. arguments.txt один на все
-            # экземпляры — это гонка по времени: пишем аргументы, запускаем
-            # экземпляр и ждём ~1.5 с, чтобы он успел их прочитать, и лишь
-            # затем перезаписываем файл для следующего. Если приёмник читает
-            # аргументы медленнее, экземпляр может взять чужие настройки;
-            # статически конфликт портов не обнаруживается.
-            if engine_main_alive():
-                self._set_status("ожидание iPad…", "#f59e0b")
-                return
-            self.engine_procs = []
-            for index in range(1, instances + 1):
-                write_arguments(self.settings, index)
-                proc = subprocess.Popen([str(ENGINE_EXE)], cwd=str(ENGINE_DIR),
-                                        creationflags=CREATE_NO_WINDOW,
-                                        close_fds=True)
-                self.engine_procs.append(proc)
-                self._log_event(
-                    f"Airplay-приёмник запущен (экземпляр {index}/{instances}, "
-                    f"сервер MirrorPad-{index})")
-                time.sleep(MULTI_INSTANCE_LAUNCH_DELAY)
-            self._set_status("запуск приёмника…", "#f59e0b")
-            return
         write_arguments(self.settings)
         if not engine_main_alive():
             subprocess.Popen([str(ENGINE_EXE)], cwd=str(ENGINE_DIR),
@@ -1447,7 +1404,6 @@ class MirrorPad:
         self._unfreeze()
         self._duck_off()
         stop_engine()
-        self.engine_procs.clear()
         if self.usb_proc and self.usb_proc.poll() is None:
             kill([self.usb_proc.pid] + [p for p, _ in processes_from(USB_PYTHON.parent.parent)])
         if self.usb_browser and self.usb_browser.poll() is None:
@@ -1473,7 +1429,7 @@ class MirrorPad:
         if new == old:
             return
         # audio_device — не стрим-ключ приёмника: применяется live через
-        # IPolicyConfig без рестарта. multi_instances — стрим-ключ.
+        # IPolicyConfig без рестарта.
         stream_keys = set(new) - {"fullscreen", "monitor", "ducking",
                                   "audio_device"}
         if any(new[k] != old[k] for k in stream_keys):
