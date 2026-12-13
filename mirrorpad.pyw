@@ -2185,8 +2185,10 @@ class MirrorPad:
             self.btn_screenshot.configure(state="disabled")
             self.btn_copy.configure(state="disabled")
             self.btn_freeze.configure(state="disabled")
-            self._set_status("USB-поток завершился", "#dc2626")
             if self.usb_proc is not None:
+                # Статус «завершился» — только если поток реально был запущен и умер;
+                # при usb_proc is None (ещё монтируется DDI и т.п.) не трогаем текущий статус.
+                self._set_status("USB-поток завершился", "#dc2626")
                 self._log_event("USB-поток завершился")
                 self.note.configure(text=self._usb_error())
                 self.usb_proc = None

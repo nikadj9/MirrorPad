@@ -26,7 +26,7 @@ Mirror your iPad screen to a Windows PC — wirelessly over AirPlay or over a US
 
 - Windows 10/11.
 - An iPad with iOS/iPadOS.
-- For USB mode only: Python 3.10+ on the PC, iPadOS 17+ with **Developer Mode** enabled on the iPad, and Chrome or Edge installed. Wireless AirPlay mode needs nothing extra.
+- For USB mode only: iPadOS 17+ with **Developer Mode** enabled on the iPad, and Chrome or Edge installed. Wireless AirPlay mode needs nothing extra. The `usb-venv/` environment is already included in the release; Python on the PC is only needed if you rebuild the environment from source.
 
 ## Download & run
 
@@ -51,9 +51,11 @@ If the iPad doesn't see the PC: make sure both devices are on the same Wi-Fi net
 
 USB mode uses the iOS developer services via [pymobiledevice3](https://github.com/doronz88/pymobiledevice3).
 
-### 1. Create the USB environment
+### 1. The USB environment
 
-USB mode requires **Python 3.10+** on the PC — the only requirement for this mode (wireless AirPlay works without Python). Create the environment once, in the same folder as `MirrorPad.exe`:
+The release archive already includes a ready **`usb-venv/`** environment — USB mode works right after extracting, nothing to install on the PC.
+
+Setting up the environment manually is a fallback option (if the folder was moved/damaged or you build from source). That requires **Python 3.10+** on the PC; create the environment in the same folder as `MirrorPad.exe`:
 
 ```powershell
 python -m venv usb-venv
@@ -82,6 +84,7 @@ Notes:
 
 ### 4. Troubleshooting
 
+- If the `usb-venv/` folder is missing next to `MirrorPad.exe` (e.g., you copied only the exe or moved the folder imperfectly) — USB mode won't start. Extract the full release or create the environment manually (see "The USB environment" above).
 - Check that the PC sees the iPad at all:
 
   ```powershell
