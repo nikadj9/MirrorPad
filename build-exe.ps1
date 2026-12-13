@@ -20,7 +20,7 @@ if (-not (Test-Path $pyi)) {
 
 # 3. Сборка onedir (оконное приложение, engine не бандлим).
 Write-Host "Собираю MirrorPad…"
-& $pyi --noconfirm --windowed --name MirrorPad --distpath dist --workpath build mirrorpad.pyw
+& $pyi --noconfirm --windowed --name MirrorPad --icon mirrorpad.ico --distpath dist --workpath build mirrorpad.pyw
 if ($LASTEXITCODE -ne 0) { throw "pyinstaller завершился с ошибкой" }
 
 # 4. Копирую движок и .cmd-лаунчер рядом с exe (если ещё нет).
@@ -29,6 +29,7 @@ if (-not (Test-Path "dist\MirrorPad\engine")) {
     Copy-Item -Recurse "engine" "dist\MirrorPad\engine"
 }
 Copy-Item -Force "MirrorPad.cmd" "dist\MirrorPad\MirrorPad.cmd"
+Copy-Item -Force "mirrorpad.ico" "dist\MirrorPad\mirrorpad.ico"
 
 # 5. Итог.
 $size = (Get-ChildItem -Recurse "dist\MirrorPad" | Measure-Object -Property Length -Sum).Sum
