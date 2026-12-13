@@ -1,105 +1,143 @@
 # MirrorPad
 
-Дублирует экран iPad на ПК с минимумом действий: запустил, на iPad выбрал
-«Повтор экрана» — картинка сама разворачивается на весь экран.
+Read this in [Russian](README.ru.md)
 
-## Запуск
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-Двойной клик по `MirrorPad.cmd` (или `mirrorpad.pyw`). Если собран exe —
-двойной клик по `dist\MirrorPad\MirrorPad.exe`.
+Mirror iPad screen to a Windows PC — wirelessly over AirPlay or over a USB cable. A small Tkinter control panel launches and supervises the receiver, applies presets, and gets out of the way.
 
-1. На iPad: Пункт управления → «Повтор экрана».
-2. Выберите имя компьютера (например, `BIG-BOY`).
-3. Через пару секунд экран iPad откроется на весь экран.
+## Features
 
-Панель управления сворачивается сама, когда начинается трансляция.
-Вернуть её: `Ctrl+Alt+M` или кнопка «Показать окно» в панели задач.
-Остановить: «Выход» в панели — приёмник при этом тоже закрывается.
+- **Two mirroring modes**: wireless AirPlay (UxPlay receiver bundled in `engine/`) and wired USB (pymobiledevice3 developer services).
+- **Auto-start and auto-revive**: the AirPlay receiver is launched by the panel and restarted automatically if it crashes.
+- **Presets**: Drawing, Text, Movies — resolution/FPS/codec in one click.
+- **Monitor selection** for the video window on multi-monitor setups.
+- **Screenshots** of the mirrored stream (PNG into `screenshots/`).
+- **Audio ducking**: lower the PC volume while mirroring.
+- **Freeze frame**: pause the picture (`Ctrl+Alt+P`) — handy for photos and diagrams.
+- **Sleep prevention** while mirroring; removed on exit.
+- **Windows toast notifications** on stream start/stop.
+- **Autostart with Windows** (HKCU Run, checkbox in the panel).
+- **Event log** (`mirrorpad-events.log`) — what happened and when.
+- **Audio device selection** for iPad sound output.
+- **Global hotkeys** for panel, window mode, and freeze.
 
-## Все возможности
+## Requirements
 
-- Приёмник AirPlay (UxPlay) запускается, падает и перезапускается сам.
-- Запрет сна ПК на время трансляции — снимается при выходе.
-- Toast-уведомления Windows о запуске/остановке трансляции.
-- Автозапуск MirrorPad вместе с Windows (HKCU Run, чекбокс в панели).
-- Пресеты «Рисование», «Текст», «Кино» — разрешение/FPS/задержка одним кликом.
-- Журнал событий: что и когда происходило (`mirrorpad-events.log`).
-- Выбор монитора для окна видео, если мониторов несколько.
-- Скриншот трансляции кнопкой (папка `screenshots`).
-- Ducking: приглушать звук на ПК во время трансляции.
-- Заморозка картинки `Ctrl+Alt+P` — удобно для фото/схем с iPad.
-- Выбор аудиоустройства для звука iPad.
-- USB-режим через кабель (pymobiledevice3, Developer Mode на iPad).
-- Хоткеи `M` — панель, `W` — окно видео, `P` — заморозка.
+- Windows 10/11.
+- Python 3.10+ — **only** if you run from source (tkinter is part of the standard library). Not needed for the portable `.exe` build.
+- An iPad with iOS/iPadOS.
+- For USB mode: iPadOS 17+, **Developer Mode** enabled on the iPad, and Chrome or Edge installed.
 
-Веб-камеры iPad как камера ПК не поддерживаются.
+## Quick start (from source)
 
-## Настройки
+```powershell
+git clone https://github.com/nikadj9/MirrorPad.git
+cd MirrorPad
+pythonw mirrorpad.pyw
+```
 
-Меняются в панели, кнопка «Применить» перезапускает приёмник.
+Or double-click `MirrorPad.cmd`. The AirPlay receiver (`engine/uxplay-windows.exe`) is already in the repository — nothing else to install for wireless mode.
 
-| Настройка | Что делает |
+## Wireless (AirPlay) setup
+
+1. Start MirrorPad — the AirPlay receiver launches automatically and advertises itself on your network under the PC's hostname. The panel hides itself once a stream begins.
+2. On the iPad: open **Control Center → Screen Mirroring**.
+3. Pick your PC from the list.
+4. A couple of seconds later the iPad screen appears on your monitor.
+
+To bring the panel back: `Ctrl+Alt+M` or the "Show window" button in the panel. To stop: "Quit" in the panel — the receiver is closed too.
+
+If the iPad doesn't see the PC: make sure both devices are on the same Wi-Fi network (not a guest network), allow the receiver through the Windows firewall, then press "Apply" to restart the receiver, and toggle Wi-Fi on the iPad.
+
+## Wired (USB) setup
+
+USB mode uses the iOS developer services via [pymobiledevice3](https://github.com/doronz88/pymobiledevice3).
+
+### 1. Create the USB environment
+
+The environment lives in a separate virtual environment next to the program (it is git-ignored and must be created once):
+
+```powershell
+python -m venv usb-venv
+usb-venv\Scripts\pip install pymobiledevice3
+```
+
+### 2. Prepare the iPad
+
+1. Connect the iPad to the PC with a cable.
+2. Tap **Trust** on the iPad when prompted.
+3. If required, enable **Developer Mode**: Settings → Privacy & Security → Developer Mode. (A passcode must be set on the iPad first; the device reboots after enabling.)
+
+### 3. Start mirroring
+
+In the MirrorPad panel select **USB** connection mode and press **Apply**. The panel then:
+
+- runs `usb-venv\Scripts\python.exe -m pymobiledevice3 --reconnect developer core-device display serve-web --http-port 8099` (output goes to `usb-mode.log`);
+- after a short delay opens Chrome or Edge in app mode at `http://127.0.0.1:8099/` in a fullscreen window — that window is your mirrored iPad screen.
+
+Notes:
+
+- Resolution/FPS settings do not apply in USB mode — the device decides the stream parameters.
+- Screenshots and freeze are AirPlay-only; in the browser window use F11 to toggle fullscreen.
+- If the stream process exits, the panel shows the last error line from `usb-mode.log`.
+
+### 4. Troubleshooting
+
+- Check that the PC sees the iPad at all:
+
+  ```powershell
+  usb-venv\Scripts\python -m pymobiledevice3 usbmux list
+  ```
+
+  If the device is not listed, reinstall the Apple Devices app (or iTunes) to refresh the USB drivers, then reconnect the cable and re-tap "Trust".
+- If the browser window never opens, look at `usb-mode.log` — usually a pairing/Developer Mode issue.
+
+## Hotkeys
+
+| Shortcut | Action |
 |---|---|
-| Разрешение | Какую картинку просить у iPad: 1080p, 2360×1640, нативные 2732×2048 или 4K |
-| Кадры в секунду | 30 / 60 / 120 (120 — только iPad Pro) |
-| Подключение | Wi-Fi (AirPlay) или USB-кабель (Developer Mode) |
-| H.265 | HEVC вместо H.264: заметно чище картинка при том же битрейте |
-| Звук iPad | Транслировать звук на ПК |
-| На весь экран | Разворачивать окно видео автоматически |
-| Низкая задержка | Без синхронизации звук/видео — меньше лаг, картинка чуть «дёргается» |
+| `Ctrl+Alt+M` | Show/hide the control panel |
+| `Ctrl+Alt+W` | Toggle the video window between fullscreen and windowed |
+| `Ctrl+Alt+P` | Freeze / resume the picture |
 
-Настройки сохраняются в `settings.json` рядом с программой.
+## Settings
 
-### Про качество
+Stored in `settings.json` next to the program; changed from the panel, and "Apply" restarts the receiver when stream parameters change.
 
-AirPlay ограничивает битрейт примерно 6 Мбит/с. Поэтому:
-- 2732×2048 при H.264 выглядит мягко, с H.265 — заметно лучше;
-- 4K имеет смысл только с H.265;
-- для рисования/игр лучше 1080p@60 и «Низкая задержка»;
-- для показа текста — нативное разрешение.
+| Setting | What it does |
+|---|---|
+| Connection | Wi-Fi (AirPlay) or USB cable |
+| Resolution | 1920×1080, 2360×1640, native 2732×2048, or 4K 3840×2160 |
+| FPS | 30 / 60 / 120 (120 — iPad Pro only) |
+| H.265 | HEVC instead of H.264 — cleaner picture at the same bitrate |
+| iPad audio | Stream iPad sound to the PC |
+| Fullscreen | Auto-expand the video window |
+| Low latency | Disable A/V sync — less lag, slightly jerkier picture |
+| Monitor | Which monitor the video window opens on |
+| Ducking | Lower PC volume during mirroring |
+| Audio device | Output device for iPad sound |
 
-### USB-режим
+About quality: AirPlay caps the bitrate around 6 Mbit/s, so 2732×2048 looks soft on H.264 and noticeably better on H.265; 4K only makes sense with H.265; for drawing/gaming use 1080p@60 with Low latency; for text use the native resolution.
 
-Работает через сервис разработчика iOS 17+ (`pymobiledevice3`). Требования:
+## Portable .exe and building
 
-- iPadOS 27+ и **Developer Mode** на iPad (Настройки → Конфиденциальность
-  и безопасность → Режим разработчика). Включить его нельзя, пока на iPad
-  установлен код-пароль.
-- Окружение `usb-venv` с `pymobiledevice3` в папке программы.
-- Chrome или Edge (картинка выводится в отдельном окне браузера).
-
-В USB-режиме iPad должен быть подключён кабелем; качество и частота кадров
-определяются самим устройством, ползунки разрешения/FPS на него не влияют.
-
-## Что внутри
-
-- `mirrorpad.pyw` — панель и вся логика (Python + Tkinter, без зависимостей).
-- `engine/` — приёмник AirPlay (UxPlay для Windows, GPLv3).
-- `usb-venv/` — Python-окружение для USB-режима (опционально).
-- `usb-mode.log` — вывод USB-режима, если что-то не запустилось.
-
-## Сборка в .exe
-
-Одноразовая сборка через PyInstaller (нужен Python в PATH и сеть для pip):
+One-time build with PyInstaller (needs Python in PATH and network access for pip):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File build-exe.ps1
 ```
 
-Скрипт создаёт `build-venv` с PyInstaller, собирает окно-приложение и
-копирует рядом с exe папку `engine` и `MirrorPad.cmd`. Результат —
-портативная папка `dist\MirrorPad`: её можно скопировать на другой ПК целиком.
+The script creates a `build-venv` with PyInstaller, builds a windowed app, and copies `engine/` and `MirrorPad.cmd` next to the executable. The result is the portable folder `dist\MirrorPad` (`MirrorPad.exe` + `engine\` + `MirrorPad.cmd`) — copy it to another PC as-is.
 
-Важно для portable-папки:
+Notes for the portable folder:
 
-- `engine\` должен лежать рядом с `MirrorPad.exe` (скрипт копирует сам);
-- для USB-режима рядом с exe нужен `usb-venv\Scripts\python.exe`,
-  иначе программа мягко сообщит, что USB-режим недоступен;
-- `build\`, `dist\` и `build-venv\` в git не попадают.
+- `engine\` must stay next to `MirrorPad.exe` (the build script copies it automatically);
+- for USB mode, a `usb-venv\Scripts\python.exe` must exist next to the exe — otherwise the panel reports that USB mode is unavailable (soft fallback, AirPlay keeps working);
+- `build\`, `dist\`, and `build-venv\` are not committed to git.
 
-## Если iPad не видит ПК
+## License and credits
 
-1. Проверьте, что iPad и ПК в одной Wi-Fi сети (не в гостевой).
-2. Разрешите приёмнику доступ в брандмауэре Windows.
-3. Нажмите «Применить» — приёмник перезапустится и заново объявит себя в сети.
-4. Выключите и включите Wi-Fi на iPad, затем откройте «Повтор экрана» снова.
+- MirrorPad is licensed under the **GNU GPL v3** — see [LICENSE](LICENSE). The repository ships UxPlay binaries in `engine/`, which are GPLv3, so the whole work is distributed under a compatible license.
+- Wireless mirroring is powered by **[UxPlay](https://github.com/antimof/UxPlay)** (copyright FDH2 / antimof) — the open-source AirPlay server that accepts the mirroring connection. The `engine/` folder contains UxPlay Windows binaries (GPLv3).
+- USB mode uses **[pymobiledevice3](https://github.com/doronz88/pymobiledevice3)** (GPL-3.0-or-later).

@@ -16,6 +16,9 @@ __pycache__/
 usb-mode.log
 mirrorpad-events.log
 
+# Скриншоты трансляции (создаются в рантайме)
+screenshots/
+
 # Системный мусор
 Thumbs.db
 desktop.ini
