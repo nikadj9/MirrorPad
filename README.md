@@ -41,7 +41,7 @@ Or double-click `MirrorPad.cmd`. The AirPlay receiver (`engine/uxplay-windows.ex
 
 ## Wireless (AirPlay) setup
 
-1. Start MirrorPad — the AirPlay receiver launches automatically and advertises itself on your network under the PC's hostname. The panel hides itself once a stream begins.
+1. Start MirrorPad — the AirPlay receiver launches automatically and advertises itself on your network under the PC's hostname. The panel hides itself once a stream begins — but only if the **Fullscreen** setting is enabled (it is, by default).
 2. On the iPad: open **Control Center → Screen Mirroring**.
 3. Pick your PC from the list.
 4. A couple of seconds later the iPad screen appears on your monitor.
@@ -100,6 +100,8 @@ Notes:
 | `Ctrl+Alt+M` | Show/hide the control panel |
 | `Ctrl+Alt+W` | Toggle the video window between fullscreen and windowed |
 | `Ctrl+Alt+P` | Freeze / resume the picture |
+
+Note: `Ctrl+Alt+W` is ignored while the picture is frozen (`Ctrl+Alt+P`) — unfreeze first (press `Ctrl+Alt+P` again or click the freeze overlay).
 
 ## Settings
 
