@@ -4,11 +4,11 @@ Read this in [Russian](README.ru.md)
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-Mirror your iPad screen to a Windows PC — wirelessly over AirPlay or over a USB cable. Portable, no installation required.
+Mirror an iPhone, iPad, or Mac to a Windows PC over AirPlay. iPhone, iPad, and Android can also connect over USB.
 
 ## Features
 
-- **Two mirroring modes**: wireless AirPlay (UxPlay receiver in `engine/`) and wired USB (pymobiledevice3 developer services).
+- **Three connection modes**: AirPlay for iPhone, iPad, and Mac, Apple USB through pymobiledevice3, and Android USB through scrcpy.
 - **Auto-start and auto-revive**: the AirPlay receiver is launched by the panel and restarted automatically if it crashes.
 - **Presets**: Drawing, Text, Movies — resolution/FPS/codec in one click.
 - **Monitor selection** for the video window on multi-monitor setups.
@@ -24,9 +24,10 @@ Mirror your iPad screen to a Windows PC — wirelessly over AirPlay or over a US
 
 ## Requirements
 
-- Windows 10/11.
-- An iPad with iOS/iPadOS.
-- For USB mode only: iPadOS 17+ with **Developer Mode** enabled on the iPad, and Chrome or Edge installed. Wireless AirPlay mode needs nothing extra. The `usb-venv/` environment is already included in the release; Python on the PC is only needed if you rebuild the environment from source.
+- Windows 10/11 x64 on the receiving PC.
+- AirPlay requires an iPhone, iPad, or Mac on the same local network.
+- Apple USB requires iOS/iPadOS 17+ with Developer Mode, Chrome or Edge, and a working Apple USB driver. The release includes Python.
+- Android USB requires Android 5.0+ and USB debugging. Audio forwarding is available from Android 11.
 
 ## Download & run
 
@@ -38,62 +39,40 @@ Mirror your iPad screen to a Windows PC — wirelessly over AirPlay or over a US
 
 ## Wireless (AirPlay) setup
 
-1. Start MirrorPad — the AirPlay receiver launches automatically and advertises itself on your network under the PC's hostname. The panel hides itself once a stream begins — but only if the **Fullscreen** setting is enabled (it is, by default).
-2. On the iPad: open **Control Center → Screen Mirroring**.
+1. Select **Wi-Fi (AirPlay)** in MirrorPad. The receiver appears under the PC's hostname. With **Fullscreen** enabled, the panel hides when streaming starts.
+2. On your iPhone, iPad, or Mac, open **Control Center → Screen Mirroring**.
 3. Pick your PC from the list.
-4. A couple of seconds later the iPad screen appears on your monitor.
+4. The shared screen appears on your monitor.
 
 To bring the panel back: `Ctrl+Alt+M` or the "Show window" button in the panel. To stop: "Quit" in the panel — the receiver is closed too.
 
-If the iPad doesn't see the PC: make sure both devices are on the same Wi-Fi network (not a guest network), allow the receiver through the Windows firewall, then press "Apply" to restart the receiver, and toggle Wi-Fi on the iPad.
+If the iPad doesn't see the PC: make sure both devices are on the same Wi-Fi network (not a guest network), allow the receiver through the Windows firewall, then press "Reconnect" to restart the receiver, and toggle Wi-Fi on the iPad.
 
-## Wired (USB) setup
+## iPhone and iPad over USB
 
-USB mode uses the iOS developer services via [pymobiledevice3](https://github.com/doronz88/pymobiledevice3).
+1. Connect the device with a data cable, unlock it, and trust the PC when prompted.
+2. Enable Developer Mode under Settings → Privacy & Security.
+3. Select **iPhone / iPad · USB** in MirrorPad. The release includes a standalone Python runtime and pymobiledevice3 in `usb-runtime/`.
 
-### 1. The USB environment
-
-The release archive already includes a ready **`usb-venv/`** environment — USB mode works right after extracting, nothing to install on the PC.
-
-Setting up the environment manually is a fallback option (if the folder was moved/damaged or you build from source). That requires **Python 3.10+** on the PC; create the environment in the same folder as `MirrorPad.exe`:
+MirrorPad mounts the Developer Disk Image and opens Chrome or Edge once the local streaming server is ready. The device controls stream resolution and FPS. Use F11 in the browser to toggle fullscreen. See `usb-mode.log` if setup fails. To check whether Windows sees the device, run:
 
 ```powershell
-python -m venv usb-venv
-usb-venv\Scripts\pip install pymobiledevice3
+.\usb-runtime\python.exe -m pymobiledevice3 usbmux list
 ```
 
-### 2. Prepare the iPad
+If the device is missing, verify the cable and the trust prompt, and check the Apple Devices app or Apple's USB driver.
 
-1. Connect the iPad to the PC with a cable.
-2. Tap **Trust** on the iPad when prompted.
-3. If required, enable **Developer Mode**: Settings → Privacy & Security → Developer Mode. (A passcode must be set on the iPad first; the device reboots after enabling.)
+## Android over USB
 
-### 3. Start mirroring
+1. On the phone, enable **Developer options → USB debugging**.
+2. Connect a data cable, unlock the phone, and approve the USB debugging prompt.
+3. Select **Android · USB** in MirrorPad. If you have connected more than one phone, choose it in the device list.
 
-In the MirrorPad panel select **USB** connection mode — the stream starts automatically (settings apply as soon as you change them). The panel then:
+The panel shows the phone model and video resolution. In windowed mode, the window fits the phone screen’s aspect ratio. Android mode uses the FPS, codec, and audio settings. Clear H.265 if the phone cannot encode HEVC. If the device is missing, check the cable, debugging prompt, and USB driver. See `android-mode.log` for details.
 
-- automatically mounts the Developer Disk Image (`pymobiledevice3 mounter auto-mount`) — on iPadOS 17+ serve-web won't start without it;
-- runs `usb-venv\Scripts\python.exe -m pymobiledevice3 --reconnect developer core-device display serve-web --http-port 8099` (output goes to `usb-mode.log`);
-- after a short delay opens Chrome or Edge in app mode at `http://127.0.0.1:8099/` in a fullscreen window — that window is your mirrored iPad screen.
+## Building from source
 
-Notes:
-
-- Resolution/FPS settings do not apply in USB mode — the device decides the stream parameters.
-- Screenshots and freeze are AirPlay-only; in the browser window use F11 to toggle fullscreen.
-- If the stream process exits, the panel shows the last error line from `usb-mode.log`.
-
-### 4. Troubleshooting
-
-- If the `usb-venv/` folder is missing next to `MirrorPad.exe` (e.g., you copied only the exe or moved the folder imperfectly) — USB mode won't start. Extract the full release or create the environment manually (see "The USB environment" above).
-- Check that the PC sees the iPad at all:
-
-  ```powershell
-  usb-venv\Scripts\python.exe -m pymobiledevice3 usbmux list
-  ```
-
-  If the device is not listed, reinstall the Apple Devices app (or iTunes) to refresh the USB drivers, then reconnect the cable and re-tap "Trust".
-- MirrorPad automatically mounts the Developer Disk Image before starting the USB stream; if mounting fails, the panel shows the error — reconnect the cable and try again.
-- If the browser window never opens, look at `usb-mode.log` — usually a pairing/Developer Mode issue.
+On Windows x64, install Python 3.14 x64 and run `powershell -ExecutionPolicy Bypass -File build-exe.ps1`. The output is `dist/MirrorPad/`, including UxPlay, the standalone Apple USB runtime, and scrcpy. The previous release folder is saved under `build/release/`. To run Apple USB from source without building, create `usb-venv` with `python -m venv usb-venv` and install `pymobiledevice3==11.75.0` into it.
 
 ## Hotkeys
 
@@ -107,11 +86,11 @@ Note: `Ctrl+Alt+W` is ignored while the picture is frozen (`Ctrl+Alt+P`) — unf
 
 ## Settings
 
-Stored in `settings.json` next to `MirrorPad.exe`; changed from the panel and applied immediately when you change them (stream parameters restart the receiver). The "Apply" button is kept for manual re-application.
+MirrorPad saves settings to `settings.json` next to `MirrorPad.exe` and applies changes immediately. Changing stream parameters restarts the receiver. Use **Reconnect** to restart the selected connection manually.
 
 | Setting | What it does |
 |---|---|
-| Connection | Wi-Fi (AirPlay) or USB cable |
+| Connection | Wi-Fi (AirPlay), Apple USB, or Android USB |
 | Resolution | 1920×1080, 2360×1640, native 2732×2048, or 4K 3840×2160 |
 | FPS | 30 / 60 / 120 (120 — iPad Pro only) |
 | H.265 | HEVC instead of H.264 — cleaner picture at the same bitrate |
@@ -128,4 +107,4 @@ About quality: AirPlay caps the bitrate around 6 Mbit/s, so 2732×2048 looks sof
 
 - MirrorPad is licensed under the **GNU GPL v3** — see [LICENSE](LICENSE). The release ships UxPlay binaries in `engine/`, which are GPLv3, so the whole work is distributed under a compatible license.
 - Wireless mirroring is powered by **[UxPlay](https://github.com/antimof/UxPlay)** (copyright FDH2 / antimof) — the open-source AirPlay server that accepts the mirroring connection. The `engine/` folder contains UxPlay Windows binaries (GPLv3).
-- USB mode uses **[pymobiledevice3](https://github.com/doronz88/pymobiledevice3)** (GPL-3.0-or-later).
+- USB mode uses **[pymobiledevice3](https://github.com/doronz88/pymobiledevice3)** (GPL-3.0-or-later).- Android mirroring uses [scrcpy](https://github.com/Genymobile/scrcpy) (Apache-2.0).

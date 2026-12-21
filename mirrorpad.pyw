@@ -7,13 +7,15 @@
 
 import ctypes
 import ctypes.wintypes as wt
+import http.client
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
 import sys
-import threading
+import tempfile
 import time
 import uuid
 import zlib
@@ -22,19 +24,29 @@ import winreg
 from pathlib import Path
 from tkinter import messagebox, scrolledtext, ttk
 
-APP_TITLE = "MirrorPad — экран iPad на ПК"
+from mirrorpad_runtime import (
+    MODES, AndroidDevice, ManagedProcess, android_devices, fit_viewport,
+    loopback_port, normalize_settings, save_json, write_atomic,
+)
+from mirrorpad_ui import CARD_BG, MUTED, PANEL_BG, TEXT, TRACK, card, configure_styles
+
+
+APP_TITLE = "MirrorPad — трансляция экрана на ПК"
 MUTEX_NAME = "MirrorPad.SingleInstance"
+MODE_LABELS = {
+    "airplay": "AirPlay",
+    "usb": "iPhone / iPad · USB",
+    "android": "Android · USB",
+}
+
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 gdi32 = ctypes.windll.gdi32
 ole32 = ctypes.windll.ole32
+shell32 = ctypes.windll.shell32
 
 CREATE_NO_WINDOW = 0x08000000
-PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-PROCESS_TERMINATE = 0x0001
-TH32CS_SNAPPROCESS = 0x00000002
-INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 SW_RESTORE = 9
 SW_MAXIMIZE = 3
 SWP_NOSIZE = 0x0001
@@ -42,6 +54,7 @@ SWP_NOMOVE = 0x0002
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
 GWL_STYLE = -16
+GWL_EXSTYLE = -20
 GA_ROOT = 2
 WS_CAPTION = 0x00C00000
 WS_THICKFRAME = 0x00040000
@@ -56,7 +69,9 @@ VK_CONTROL, VK_MENU, VK_M, VK_W, VK_P = 0x11, 0x12, 0x4D, 0x57, 0x50
 PW_RENDERFULLCONTENT = 2
 COINIT_APARTMENTTHREADED = 2
 CLSCTX_ALL = 23
-USB_PORT = 8099
+USB_START_TIMEOUT = 60.0
+USB_MOUNT_TIMEOUT = 180.0
+RECEIVER_STABLE_TIME = 15.0
 CF_DIB = 8
 GMEM_MOVEABLE = 0x0002
 ES_CONTINUOUS = 0x80000000
@@ -73,6 +88,19 @@ DEVICE_STATE_ACTIVE = 1
 STGM_READ = 0
 VT_BSTR = 8
 VT_LPWSTR = 31
+APP_USER_MODEL_ID = "MirrorPad.ScreenMirroring"
+APP_USER_MODEL_KEY = "9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"
+APP_USER_MODEL_ID_PID = 5
+WINDOW_RELAUNCH_COMMAND_PID = 2
+WINDOW_RELAUNCH_ICON_PID = 3
+WINDOW_RELAUNCH_NAME_PID = 4
+IID_PROPERTY_STORE = "886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"
+WM_SETICON = 0x0080
+ICON_SMALL = 0
+ICON_BIG = 1
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x0010
+SM_CXSMICON, SM_CYSMICON, SM_CXICON, SM_CYICON = 49, 50, 11, 12
 # PKEY_Device_FriendlyName (functiondiscoverykeys_devpkey.h) — дружественное имя устройства.
 PKEY_DEVICE_FRIENDLY_NAME = "a45c254e-df1c-4efd-8020-67d146a850e0"
 PKEY_DEVICE_FRIENDLY_NAME_PID = 14
@@ -85,10 +113,16 @@ def base_dir() -> Path:
 
 
 BASE = base_dir()
+ICON_ICO = BASE / "mirrorpad.ico"
+ICON_PNG = BASE / "mirrorpad.png"
 ENGINE_DIR = BASE / "engine"
 ENGINE_EXE = ENGINE_DIR / "uxplay-windows.exe"
-ENGINE_MAIN = "uxplay-windows.exe"
-USB_PYTHON = BASE / "usb-venv" / "Scripts" / "python.exe"
+USB_RUNTIME = BASE / "usb-runtime"
+USB_PYTHON = USB_RUNTIME / "python.exe"
+USB_VENV = BASE / "usb-venv"
+ANDROID_DIR = BASE / "android-tools"
+SCRCPY_EXE = ANDROID_DIR / "scrcpy.exe"
+ADB_EXE = ANDROID_DIR / "adb.exe"
 SETTINGS_FILE = BASE / "settings.json"
 
 RESOLUTIONS = [
@@ -122,12 +156,7 @@ PRESETS = {
              "fullscreen": True, "low_latency": False},
 }
 
-kernel32.OpenProcess.restype = wt.HANDLE
-kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
 kernel32.CreateMutexW.restype = wt.HANDLE
-kernel32.QueryFullProcessImageNameW.argtypes = [
-    wt.HANDLE, wt.DWORD, ctypes.c_wchar_p, ctypes.POINTER(wt.DWORD)]
-kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
 kernel32.CloseHandle.argtypes = [wt.HANDLE]
 kernel32.SetThreadExecutionState.restype = wt.DWORD
 kernel32.SetThreadExecutionState.argtypes = [ctypes.c_uint]
@@ -137,6 +166,8 @@ user32.IsWindow.argtypes = [wt.HWND]
 user32.SetForegroundWindow.argtypes = [wt.HWND]
 user32.GetWindowTextLengthW.argtypes = [wt.HWND]
 user32.GetWindowTextW.argtypes = [wt.HWND, ctypes.c_wchar_p, ctypes.c_int]
+user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+user32.GetAncestor.restype = wt.HWND
 user32.GetWindowThreadProcessId.restype = wt.DWORD
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
@@ -147,11 +178,31 @@ user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, wt.UINT]
 user32.MonitorFromWindow.restype = wt.HANDLE
 user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+user32.MonitorFromRect.argtypes = [ctypes.POINTER(wt.RECT), wt.DWORD]
+user32.MonitorFromRect.restype = wt.HANDLE
 user32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.c_void_p]
 user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
 user32.GetWindowRect.restype = wt.BOOL
+user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+user32.GetClientRect.restype = wt.BOOL
+user32.LoadImageW.argtypes = [wt.HANDLE, wt.LPCWSTR, wt.UINT, ctypes.c_int,
+                             ctypes.c_int, wt.UINT]
+user32.LoadImageW.restype = wt.HANDLE
+user32.DestroyIcon.argtypes = [wt.HANDLE]
+user32.SendMessageTimeoutW.argtypes = [
+    wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM, wt.UINT, wt.UINT,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+user32.SendMessageTimeoutW.restype = wt.LPARAM
+if hasattr(user32, "GetDpiForWindow"):
+    user32.GetDpiForWindow.argtypes = [wt.HWND]
+    user32.GetDpiForWindow.restype = wt.UINT
+if hasattr(user32, "GetSystemMetricsForDpi"):
+    user32.GetSystemMetricsForDpi.argtypes = [ctypes.c_int, wt.UINT]
+user32.AdjustWindowRectEx.argtypes = [ctypes.POINTER(wt.RECT), wt.DWORD, wt.BOOL, wt.DWORD]
+user32.AdjustWindowRectEx.restype = wt.BOOL
 user32.PrintWindow.restype = wt.BOOL
 user32.PrintWindow.argtypes = [wt.HWND, ctypes.c_void_p, ctypes.c_uint]
 user32.GetWindowDC.restype = ctypes.c_void_p
@@ -186,21 +237,6 @@ ole32.CoCreateInstance.argtypes = [
     ctypes.POINTER(ctypes.c_void_p)]
 kernel32.lstrlenW.restype = ctypes.c_int
 kernel32.lstrlenW.argtypes = [ctypes.c_wchar_p]
-
-
-class PROCESSENTRY32W(ctypes.Structure):
-    _fields_ = [
-        ("dwSize", wt.DWORD),
-        ("cntUsage", wt.DWORD),
-        ("th32ProcessID", wt.DWORD),
-        ("th32DefaultHeapID", ctypes.c_size_t),
-        ("th32ModuleID", wt.DWORD),
-        ("cntThreads", wt.DWORD),
-        ("th32ParentProcessID", wt.DWORD),
-        ("pcPriClassBase", ctypes.c_long),
-        ("dwFlags", wt.DWORD),
-        ("szExeFile", wt.WCHAR * 260),
-    ]
 
 
 class MONITORINFO(ctypes.Structure):
@@ -249,7 +285,16 @@ class PROPVARIANT(ctypes.Structure):
         ("w_reserved2", ctypes.c_ushort),
         ("w_reserved3", ctypes.c_ushort),
         ("value", ctypes.c_void_p),
+        ("union_tail", ctypes.c_size_t),
     ]
+
+
+shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wt.LPCWSTR]
+shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+shell32.SHGetPropertyStoreForWindow.argtypes = [
+    wt.HWND, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+]
+shell32.SHGetPropertyStoreForWindow.restype = ctypes.c_long
 
 
 class _COM_VTABLE(ctypes.Structure):
@@ -300,65 +345,90 @@ def _guid(text: str) -> ctypes.Array:
     return (ctypes.c_byte * 16)(*uuid.UUID(text).bytes_le)
 
 
-def _process_path(pid: int) -> str:
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not handle:
-        return ""
+def _set_window_taskbar_properties(hwnd: int, properties: dict[int, str | None]) -> None:
+    apartment = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    if apartment < 0 and apartment & 0xFFFFFFFF != 0x80010106:  # RPC_E_CHANGED_MODE
+        raise OSError(f"COM 0x{apartment & 0xFFFFFFFF:08X}")
+    store = ctypes.c_void_p()
     try:
-        size = wt.DWORD(1024)
-        buf = ctypes.create_unicode_buffer(size.value)
-        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-            return buf.value
-        return ""
+        result = shell32.SHGetPropertyStoreForWindow(
+            hwnd, ctypes.byref(_guid(IID_PROPERTY_STORE)), ctypes.byref(store))
+        if result < 0:
+            raise OSError(f"SHGetPropertyStoreForWindow 0x{result & 0xFFFFFFFF:08X}")
+        set_value = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(PROPERTYKEY),
+            ctypes.POINTER(PROPVARIANT))(_com_method(store.value, 6))
+        for pid, text in properties.items():
+            key = PROPERTYKEY(_guid(APP_USER_MODEL_KEY), pid)
+            variant = PROPVARIANT()
+            if text is not None:
+                buffer = ctypes.create_unicode_buffer(text)
+                variant.vt = VT_LPWSTR
+                variant.value = ctypes.addressof(buffer)
+            result = set_value(store, ctypes.byref(key), ctypes.byref(variant))
+            if result < 0:
+                raise OSError(f"IPropertyStore::SetValue({pid}) 0x{result & 0xFFFFFFFF:08X}")
     finally:
-        kernel32.CloseHandle(handle)
+        _com_release(store.value)
+        if apartment >= 0:
+            ole32.CoUninitialize()
 
 
-def _all_pids() -> list[int]:
-    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if snap == INVALID_HANDLE_VALUE:
-        return []
-    entry = PROCESSENTRY32W()
-    entry.dwSize = ctypes.sizeof(entry)
-    pids = []
-    try:
-        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
-        while ok:
-            pids.append(entry.th32ProcessID)
-            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
-    finally:
-        kernel32.CloseHandle(snap)
-    return pids
+class TaskbarBranding:
+    """Share one taskbar group and DPI-sized icons across MirrorPad's windows."""
 
+    def __init__(self) -> None:
+        self.windows: dict[int, int] = {}
+        self.icons: dict[tuple[int, int], int] = {}
+        self.properties = {
+            WINDOW_RELAUNCH_COMMAND_PID: autostart_command(),
+            WINDOW_RELAUNCH_NAME_PID: "MirrorPad",
+            WINDOW_RELAUNCH_ICON_PID: (
+                f"{sys.executable},-1" if getattr(sys, "frozen", False) else f"{ICON_ICO},0"),
+            # Explorer refreshes the group as soon as the AppID is set.
+            APP_USER_MODEL_ID_PID: APP_USER_MODEL_ID,
+        }
 
-def processes_from(folder: Path) -> list[tuple[int, str]]:
-    root = str(folder).lower() + os.sep
-    found = []
-    for pid in _all_pids():
-        path = _process_path(pid)
-        if path and path.lower().startswith(root):
-            found.append((pid, path))
-    return found
+    def apply(self, hwnd: int) -> None:
+        dpi = user32.GetDpiForWindow(hwnd) if hasattr(user32, "GetDpiForWindow") else 96
+        dpi = dpi or 96
+        previous = self.windows.get(hwnd)
+        if dpi == previous:
+            return
+        for kind, x_metric, y_metric in (
+            (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+            (ICON_BIG, SM_CXICON, SM_CYICON),
+        ):
+            if hasattr(user32, "GetSystemMetricsForDpi"):
+                size = tuple(user32.GetSystemMetricsForDpi(metric, dpi)
+                             for metric in (x_metric, y_metric))
+            else:
+                size = tuple(user32.GetSystemMetrics(metric) for metric in (x_metric, y_metric))
+            if size not in self.icons:
+                icon = user32.LoadImageW(None, str(ICON_ICO), IMAGE_ICON, *size, LR_LOADFROMFILE)
+                if icon:
+                    self.icons[size] = icon
+            icon = self.icons.get(size)
+            if icon:
+                user32.SendMessageTimeoutW(hwnd, WM_SETICON, kind, icon, 0x0002, 200, None)
+        if previous is None:
+            _set_window_taskbar_properties(hwnd, self.properties)
+        self.windows[hwnd] = dpi
 
+    def remove(self, hwnd: int | None) -> None:
+        if hwnd not in self.windows:
+            return
+        del self.windows[hwnd]
+        if user32.IsWindow(hwnd):
+            try:
+                _set_window_taskbar_properties(hwnd, dict.fromkeys(reversed(self.properties)))
+            except OSError:
+                pass
 
-def engine_processes() -> list[tuple[int, str]]:
-    return processes_from(ENGINE_DIR)
-
-
-def engine_main_alive() -> bool:
-    return any(Path(p).name.lower() == ENGINE_MAIN for _, p in engine_processes())
-
-
-def kill(pids) -> None:
-    for pid in pids:
-        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
-        if handle:
-            kernel32.TerminateProcess(handle, 1)
-            kernel32.CloseHandle(handle)
-
-
-def stop_engine() -> None:
-    kill(pid for pid, _ in engine_processes())
+    def close(self) -> None:
+        for icon in self.icons.values():
+            user32.DestroyIcon(icon)
+        self.icons.clear()
 
 
 def _save_png(path: Path, width: int, height: int, pixels: bytes) -> None:
@@ -862,10 +932,9 @@ def visible_windows() -> list[tuple[int, int, str]]:
     return result
 
 
-def find_video_window() -> int | None:
-    engine_pids = {pid for pid, _ in engine_processes()}
-    for hwnd, pid, _ in visible_windows():
-        if pid in engine_pids:
+def find_video_window(pid: int, title: str | None = None) -> int | None:
+    for hwnd, owner, caption in visible_windows():
+        if owner == pid and (title is None or title == caption):
             return hwnd
     return None
 
@@ -896,7 +965,8 @@ def monitor_list() -> list[tuple[int, str]]:
     return result
 
 
-def set_fullscreen(hwnd: int, on: bool, monitor_index: int = 0) -> None:
+def set_fullscreen(hwnd: int, on: bool, monitor_index: int = 0,
+                   aspect: float | None = None) -> None:
     """on: рамка без заголовка на весь монитор; off: обычное окно по центру."""
     style = user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
     if on:
@@ -918,10 +988,13 @@ def set_fullscreen(hwnd: int, on: bool, monitor_index: int = 0) -> None:
     else:
         screen = area = wt.RECT(0, 0, user32.GetSystemMetrics(0),
                                 user32.GetSystemMetrics(1))
-    if on and monitor_index > 0:
+    if monitor_index > 0 and (on or aspect is not None):
         monitors = _monitor_rects()
         if 0 < monitor_index <= len(monitors):
             screen = monitors[monitor_index - 1][0]
+            target = user32.MonitorFromRect(ctypes.byref(screen), MONITOR_DEFAULTTONEAREST)
+            if target and user32.GetMonitorInfoW(target, ctypes.byref(info)):
+                area = info.rcWork
 
     if on:
         user32.SetWindowPos(hwnd, HWND_TOPMOST, screen.left, screen.top,
@@ -933,11 +1006,19 @@ def set_fullscreen(hwnd: int, on: bool, monitor_index: int = 0) -> None:
     # Снимаем maximize до смены размеров, иначе окно вернётся в развёрнутый вид.
     user32.ShowWindow(hwnd, SW_RESTORE)
     width = int((area.right - area.left) * 0.66)
-    height = width * 3 // 4
     max_height = int((area.bottom - area.top) * 0.85)
-    if height > max_height:
-        height = max_height
-        width = height * 4 // 3
+    if aspect is None:
+        width, height = fit_viewport(width, max_height, 4 / 3)
+    else:
+        frame = wt.RECT(0, 0, 0, 0)
+        ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        user32.AdjustWindowRectEx(ctypes.byref(frame), style, False, ex_style)
+        frame_width = frame.right - frame.left
+        frame_height = frame.bottom - frame.top
+        width, height = fit_viewport(max(1, width - frame_width),
+                                     max(1, max_height - frame_height), aspect)
+        width += frame_width
+        height += frame_height
     left = area.left + (area.right - area.left - width) // 2
     top = area.top + (area.bottom - area.top - height) // 2
     user32.SetWindowPos(hwnd, HWND_NOTOPMOST, left, top, width, height,
@@ -945,24 +1026,17 @@ def set_fullscreen(hwnd: int, on: bool, monitor_index: int = 0) -> None:
 
 
 def load_settings() -> dict:
-    data = dict(DEFAULT_SETTINGS)
     try:
         saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        if isinstance(saved, dict):
-            for key in DEFAULT_SETTINGS:
-                if key in saved:
-                    data[key] = saved[key]
     except (OSError, ValueError):
-        pass
-    return data
+        saved = None
+    return normalize_settings(saved, DEFAULT_SETTINGS, len(RESOLUTIONS), FPS_CHOICES)
 
 
-def save_settings(data: dict) -> None:
-    try:
-        SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                                 encoding="utf-8")
-    except OSError:
-        pass
+def usb_python() -> Path:
+    if USB_PYTHON.is_file():
+        return USB_PYTHON
+    return USB_VENV / "Scripts" / "python.exe"
 
 
 def autostart_command() -> str:
@@ -1024,12 +1098,8 @@ def engine_arguments(settings: dict) -> str:
 
 def write_arguments(settings: dict) -> None:
     path = arguments_file()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(engine_arguments(settings) + "\n",
-                        encoding="utf-8")
-    except OSError:
-        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, engine_arguments(settings) + "\n")
 
 
 def acquire_single_instance() -> bool:
@@ -1068,8 +1138,37 @@ class MirrorPad:
         self.display_done = False
         self.panel_hidden = False
         self.hotkey_latch: dict[int, bool] = {}
-        self.usb_proc: subprocess.Popen | None = None
-        self.usb_browser: subprocess.Popen | None = None
+        self.engine: ManagedProcess | None = None
+        self.engine_started = 0.0
+        self.usb_proc: ManagedProcess | None = None
+        self.usb_browser: ManagedProcess | None = None
+        self.usb_view_hwnd: int | None = None
+        self.usb_mount: ManagedProcess | None = None
+        self.usb_port = 0
+        self.usb_deadline = 0.0
+        self.usb_ready = False
+        self.usb_mount_attempts = 0
+        self.usb_retry_at = 0.0
+        self.adb_server: ManagedProcess | None = None
+        self.adb_query: ManagedProcess | None = None
+        self.adb_output = None
+        self.adb_env: dict | None = None
+        self.adb_port = 0
+        self.adb_deadline = 0.0
+        self.adb_ready = False
+        self.android: ManagedProcess | None = None
+        self.android_log = BASE / "android-mode.log"
+        self.android_devices: dict[str, AndroidDevice] = {}
+        self.android_choices: tuple[str, ...] = ()
+        self.android_size: tuple[int, int] | None = None
+        self._next_android_size_check = 0.0
+        self._android_log_offset = 0
+        self.android_title = "MirrorPad — Android"
+        self.android_deadline = 0.0
+        self.android_failed = False
+        self.android_selected = ""
+        self._start_callback: str | None = None
+        self._closing = False
         self.usb_log = BASE / "usb-mode.log"
         self.engine_failures = 0
         self.respawn_at = 0.0
@@ -1078,11 +1177,11 @@ class MirrorPad:
         self.event_log: list[str] = []
         self.event_log_file = BASE / "mirrorpad-events.log"
         self._log_window: tk.Toplevel | None = None
-        self._engine_seen_alive = False
         self._engine_dead_logged = False
         self.frozen = False
         self._freeze_window: tk.Toplevel | None = None
         self._freeze_rect: tuple[int, int, int, int] | None = None
+        self._freeze_image: tk.PhotoImage | None = None
         self._duck_active = False
         self._duck_com_initialized = False
         self._duck_original_volume: float | None = None
@@ -1090,24 +1189,24 @@ class MirrorPad:
         self._duck_error_logged = False
         self._loading_settings = False
         self.session_start: float | None = None
-        # USB-монтирование: флаг «идёт worker» + счётчик поколений для отбрасывания
-        # устаревших колбэков после перезапуска/остановки потока.
-        self._usb_mounting = False
-        self._usb_gen = 0
+        self._taskbar = TaskbarBranding()
+        self._taskbar_failed: set[int] = set()
 
         root.title(APP_TITLE)
-        root.resizable(False, False)
-        root.configure(bg="#f3f4f6")
+        root.resizable(True, False)
+        root.configure(bg=PANEL_BG)
         root.protocol("WM_DELETE_WINDOW", self.quit)
         # Иконка окна и таскбара; в frozen-режиме BASE — папка exe, где
         # build-скрипт кладёт mirrorpad.ico рядом. Отсутствует — молча пропускаем.
         try:
-            root.iconbitmap(str(BASE / "mirrorpad.ico"))
+            root.iconbitmap(default=str(ICON_ICO))
         except Exception:
             pass
 
         self._build_ui()
         self._sync_widgets()
+        root.update_idletasks()
+        self._brand_window(self._panel_hwnd())
         self._start()
 
         self.root.after(300, self._poll)
@@ -1117,176 +1216,159 @@ class MirrorPad:
     # ---------- интерфейс ----------
 
     def _build_ui(self) -> None:
-        title = tk.Label(self.root, text="MirrorPad", bg="#f3f4f6",
-                         fg="#111827", font=("Segoe UI", 12, "bold"))
-        title.pack(anchor="w", padx=18, pady=(12, 0))
+        self.root.minsize(round(self.root.winfo_fpixels("1i") * 6.4), 1)
+        self._ui_images = configure_styles(self.root)
 
-        header = tk.Frame(self.root, bg="#f3f4f6")
-        header.pack(fill="x", padx=18, pady=(2, 2))
-        self.dot = tk.Canvas(header, width=14, height=14, bg="#f3f4f6",
-                             highlightthickness=0)
-        self.dot.pack(side="left")
-        self.dot_id = self.dot.create_oval(2, 2, 12, 12, fill="#f59e0b", outline="")
-        tk.Label(header, text="  Статус:", bg="#f3f4f6", fg="#374151",
-                 font=("Segoe UI", 10)).pack(side="left")
-        self.status = tk.Label(header, text="запуск…", bg="#f3f4f6",
-                               fg="#111827", font=("Segoe UI", 10, "bold"))
-        self.status.pack(side="left")
-        # Таймер сессии: прошедшее время трансляции, пусто без трансляции.
-        self.timer_label = tk.Label(header, text="", bg="#f3f4f6",
-                                    fg="#6b7280", font=("Segoe UI", 10))
-        self.timer_label.pack(side="right")
+        def label(parent, text="", *, size=10, color=TEXT, bg=CARD_BG, bold=False):
+            return tk.Label(parent, text=text, bg=bg, fg=color, anchor="w", justify="left",
+                            font=("Segoe UI Semibold" if bold else "Segoe UI", size))
 
-        self.hint = tk.Label(
-            self.root, bg="#f3f4f6", fg="#4b5563", justify="left", anchor="w",
-            font=("Segoe UI", 9),
-            text=(
-                "1. На iPad: Пункт управления → «Повтор экрана».\n"
-                f"2. Выберите «{socket.gethostname()}».\n"
-                "iPad и ПК должны быть в одной сети.\n"
-                "Ctrl+Alt+M — панель, Ctrl+Alt+W — окно/полный экран,\n"
-                "Ctrl+Alt+P — заморозить / продолжить трансляцию."
-            ),
-        )
-        self.hint.pack(fill="x", padx=18, pady=(6, 0))
+        def field(parent, caption, values=()):
+            frame = tk.Frame(parent, bg=CARD_BG)
+            label(frame, caption, size=9, color=MUTED, bold=True).pack(fill="x", pady=(0, 3))
+            combo = ttk.Combobox(frame, values=values, width=17, state="readonly",
+                                 font=("Segoe UI", 10), style="Pad.TCombobox")
+            combo.pack(fill="x")
+            return frame, combo
 
-        presets = tk.Frame(self.root, bg="#f3f4f6")
-        presets.pack(fill="x", padx=18, pady=(8, 0))
-        tk.Label(presets, text="Пресеты:", bg="#f3f4f6", fg="#374151",
-                 font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
-        for name in PRESETS:
-            ttk.Button(presets, text=name,
-                       command=lambda n=name: self.apply_preset(n)
-                       ).pack(side="left", padx=(0, 6))
+        def button(parent, text, command, style_name="Pad.TButton", disabled=False):
+            return ttk.Button(parent, text=text, command=command, style=style_name, width=0,
+                              state="disabled" if disabled else "normal")
 
-        box = tk.LabelFrame(self.root, text=" Настройки ", bg="#f3f4f6",
-                            fg="#374151", font=("Segoe UI", 9),
-                            bd=1, relief="groove")
-        box.pack(fill="x", padx=14, pady=(10, 0))
-        grid = tk.Frame(box, bg="#f3f4f6")
-        grid.pack(fill="x", padx=10, pady=8)
-        grid.columnconfigure(1, weight=1)
+        header = tk.Frame(self.root, bg=PANEL_BG)
+        header.pack(fill="x", padx=23, pady=(18, 14))
+        if ICON_PNG.is_file():
+            artwork = tk.PhotoImage(master=self.root, file=str(ICON_PNG))
+            scale = max(1, round(4 * 96 / self.root.winfo_fpixels("1i")))
+            self._brand_image = artwork.subsample(scale)
+            tk.Label(header, image=self._brand_image, bg=PANEL_BG, bd=0
+                     ).pack(side="left", padx=(0, 10))
+        label(header, "MirrorPad", size=22, bg=PANEL_BG, bold=True).pack(side="left")
 
-        def label(row: int, text: str) -> None:
-            tk.Label(grid, text=text, bg="#f3f4f6", fg="#374151",
-                     font=("Segoe UI", 9)).grid(row=row, column=0, sticky="w",
-                                                pady=2, padx=(0, 10))
+        nav = tk.Frame(self.root, bg=TRACK)
+        nav.pack(fill="x", padx=23, pady=(0, 12), ipadx=4, ipady=4)
+        self.mode = tk.StringVar(value=self.settings["mode"])
+        for column, mode in enumerate(MODES):
+            nav.grid_columnconfigure(column, weight=1, uniform="mode")
+            ttk.Radiobutton(nav, text=MODE_LABELS[mode], value=mode, variable=self.mode,
+                            command=self._on_setting_changed, style="Mode.TRadiobutton"
+                            ).grid(row=0, column=column, sticky="ew", padx=3, pady=3)
 
-        label(0, "Разрешение")
-        self.cb_res = ttk.Combobox(grid, state="readonly", width=30,
-                                   values=[r[0] for r in RESOLUTIONS])
-        self.cb_res.grid(row=0, column=1, sticky="w", pady=2)
-        self.cb_res.bind("<<ComboboxSelected>>", self._on_setting_changed)
+        session = card(self.root, (0, 10))
+        status_row = tk.Frame(session, bg=CARD_BG)
+        status_row.pack(fill="x", pady=(5, 12))
+        self.dot = tk.Canvas(status_row, width=40, height=40, bg=CARD_BG, highlightthickness=0)
+        self.dot_halo = self.dot.create_oval(2, 2, 38, 38, fill="#FFF2DC", outline="")
+        self.dot_id = self.dot.create_oval(15, 15, 25, 25, fill="#B56B09", outline="")
+        self.dot.pack(side="left", anchor="n", padx=(0, 11))
+        self.timer_label = label(status_row, color="#5743BA", bg="#F0ECFB", bold=True)
+        status_text = tk.Frame(status_row, bg=CARD_BG)
+        status_text.pack(side="left", fill="x", expand=True)
+        self.status = label(status_text, "Запуск…", size=14, bold=True)
+        self.status.configure(wraplength=415)
+        self.status.pack(fill="x")
+        self.hint = label(status_text, color=MUTED, size=9)
+        self.hint.configure(wraplength=402)
+        self.hint.pack(fill="x", pady=(2, 0))
 
-        label(1, "Кадры в секунду")
-        self.cb_fps = ttk.Combobox(grid, state="readonly", width=8,
-                                   values=FPS_CHOICES)
-        self.cb_fps.grid(row=1, column=1, sticky="w", pady=2)
-        self.cb_fps.bind("<<ComboboxSelected>>", self._on_setting_changed)
+        device_row, self.cb_android = field(session, "Телефон")
+        self.android_device_row = device_row
+        self.cb_android.bind("<<ComboboxSelected>>", self._select_android)
+        self.cb_android.set("Ожидание телефона")
+        self.cb_android.configure(state="disabled")
 
-        label(2, "Подключение")
-        self.cb_mode = ttk.Combobox(
-            grid, state="readonly", width=30,
-            values=["Wi-Fi (AirPlay)", "USB-кабель (Developer Mode)"])
-        self.cb_mode.grid(row=2, column=1, sticky="w", pady=2)
-        self.cb_mode.bind("<<ComboboxSelected>>", self._on_setting_changed)
+        actions = tk.Frame(session, bg=CARD_BG)
+        actions.pack(fill="x", pady=(0, 4))
+        self.btn_show = button(actions, "Показать экран", self.show_video,
+                               "Primary.Pad.TButton", disabled=True)
+        self.btn_show.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        actions.grid_columnconfigure(0, weight=1)
+        self.btn_screenshot = button(actions, "Снимок", self._screenshot, disabled=True)
+        self.btn_copy = button(actions, "В буфер", self._copy_screenshot, disabled=True)
+        self.btn_window = button(actions, "На весь экран", self.toggle_window_mode, disabled=True)
+        self.btn_freeze = button(actions, "Заморозить", self._toggle_freeze, disabled=True)
+        self.native_actions = (self.btn_screenshot, self.btn_copy, self.btn_window, self.btn_freeze)
+        for column, widget in enumerate(self.native_actions, 1):
+            widget.grid(row=0, column=column, padx=(4, 0))
 
-        label(3, "Монитор")
-        self.monitor_options = ["Авто — ближайший"] + [
-            text for _, text in monitor_list()]
-        self.cb_monitor = ttk.Combobox(grid, state="readonly", width=30,
-                                       values=self.monitor_options)
-        self.cb_monitor.grid(row=3, column=1, sticky="w", pady=2)
-        self.cb_monitor.bind("<<ComboboxSelected>>", self._on_setting_changed)
+        settings = card(self.root, (0, 6))
+        self.btn_settings = button(settings, "Настройки трансляции  ▾", self._toggle_settings,
+                                   "Disclosure.Pad.TButton")
+        self.btn_settings.pack(fill="x")
+        self.settings_body = tk.Frame(settings, bg=CARD_BG)
+        self.fields_grid = tk.Frame(self.settings_body, bg=CARD_BG)
+        self.fields_grid.pack(fill="x")
+        self.fields_grid.columnconfigure((0, 1), weight=1, uniform="field")
 
-        label(4, "Аудиоустройство")
+        self.res_field, self.cb_res = field(self.fields_grid, "Разрешение", [r[0] for r in RESOLUTIONS])
+        self.fps_field, self.cb_fps = field(self.fields_grid, "Кадры в секунду", FPS_CHOICES)
+        self.monitor_options = ["Авто — ближайший"] + [text for _, text in monitor_list()]
+        self.monitor_field, self.cb_monitor = field(self.fields_grid, "Монитор", self.monitor_options)
         audio_devices = render_devices()
-        self._audio_device_names = ["Системное по умолчанию"] + [
-            name for name, _ in audio_devices]
+        self._audio_device_names = ["Системное по умолчанию"] + [name for name, _ in audio_devices]
         self._audio_device_ids = [""] + [device_id for _, device_id in audio_devices]
-        self.cb_audio = ttk.Combobox(grid, state="readonly", width=30,
-                                     values=self._audio_device_names)
-        self.cb_audio.grid(row=4, column=1, sticky="w", pady=2)
-        self.cb_audio.bind("<<ComboboxSelected>>", self._on_setting_changed)
+        self.audio_field, self.cb_audio = field(self.fields_grid, "Вывод звука", self._audio_device_names)
+        for combo in (self.cb_res, self.cb_fps, self.cb_monitor, self.cb_audio):
+            combo.bind("<<ComboboxSelected>>", self._on_setting_changed)
 
-        self.var_h265 = tk.BooleanVar()
-        self.var_audio = tk.BooleanVar()
-        self.var_full = tk.BooleanVar()
-        self.var_lowlat = tk.BooleanVar()
-        self.var_ducking = tk.BooleanVar()
-        self.var_h265.trace_add("write", lambda *_: self._on_setting_changed())
-        self.var_audio.trace_add("write", lambda *_: self._on_setting_changed())
-        self.var_full.trace_add("write", lambda *_: self._on_setting_changed())
-        self.var_lowlat.trace_add("write", lambda *_: self._on_setting_changed())
-        self.var_ducking.trace_add("write", lambda *_: self._on_setting_changed())
-        checks = tk.Frame(grid, bg="#f3f4f6")
-        checks.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        ttk.Checkbutton(checks, text="H.265 (лучше картинка при том же битрейте)",
-                        variable=self.var_h265).grid(row=0, column=0, sticky="w")
-        ttk.Checkbutton(checks, text="Звук iPad", variable=self.var_audio
-                        ).grid(row=0, column=1, sticky="w", padx=(14, 0))
-        ttk.Checkbutton(checks, text="На весь экран", variable=self.var_full
-                        ).grid(row=1, column=0, sticky="w", pady=(2, 0))
-        ttk.Checkbutton(checks, text="Низкая задержка (без синхронизации A/V)",
-                        variable=self.var_lowlat
-                        ).grid(row=1, column=1, sticky="w", padx=(14, 0), pady=(2, 0))
-        ttk.Checkbutton(checks,
-                        text="Приглушать системный звук при трансляции",
-                        variable=self.var_ducking).grid(row=2, column=0,
-                                                        columnspan=2,
-                                                        sticky="w", pady=(2, 0))
+        self.var_h265 = tk.BooleanVar(self.root)
+        self.var_audio = tk.BooleanVar(self.root)
+        self.var_full = tk.BooleanVar(self.root)
+        self.var_lowlat = tk.BooleanVar(self.root)
+        self.var_ducking = tk.BooleanVar(self.root)
+        self.check_row = tk.Frame(self.settings_body, bg=CARD_BG)
+        self.check_row.pack(fill="x", pady=(5, 0))
+        checks = (
+            ("На весь экран", self.var_full),
+            ("Звук устройства", self.var_audio),
+            ("H.265", self.var_h265),
+            ("Низкая задержка", self.var_lowlat),
+            ("Приглушать звук ПК", self.var_ducking),
+        )
+        self.options = []
+        for index, (caption, variable) in enumerate(checks):
+            variable.trace_add("write", lambda *_: self._on_setting_changed())
+            option = ttk.Checkbutton(self.check_row, text=caption,
+                                     variable=variable, style="Pad.TCheckbutton")
+            option.grid(row=index // 3, column=index % 3, sticky="w", padx=(0, 15))
+            self.options.append(option)
 
-        self.note = tk.Label(box, text="", bg="#f3f4f6", fg="#b45309",
-                             font=("Segoe UI", 8), justify="left", wraplength=400)
-        self.note.pack(fill="x", padx=12, pady=(0, 6))
+        self.presets_row = tk.Frame(self.settings_body, bg=CARD_BG)
+        label(self.presets_row, "Профили", color=MUTED, size=9).pack(side="left", padx=(0, 7))
+        for name in PRESETS:
+            button(self.presets_row, name, lambda name=name: self.apply_preset(name)
+                   ).pack(side="left", padx=(0, 5))
 
-        # Два ряда: сверху действия с трансляцией, снизу сервисные кнопки.
-        buttons = tk.Frame(self.root, bg="#f3f4f6")
-        buttons.pack(fill="x", padx=18, pady=(10, 12))
-        actions = tk.Frame(buttons, bg="#f3f4f6")
-        actions.pack(fill="x")
-        service = tk.Frame(buttons, bg="#f3f4f6")
-        service.pack(fill="x", pady=(8, 0))
-        self.btn_show = ttk.Button(actions, text="Показать окно",
-                                   command=self.show_video, state="disabled")
-        self.btn_show.pack(side="left")
-        self.btn_screenshot = ttk.Button(actions, text="Снимок",
-                                         command=self._screenshot,
-                                         state="disabled")
-        self.btn_screenshot.pack(side="left", padx=(8, 0))
-        self.btn_copy = ttk.Button(actions, text="Скриншот в буфер",
-                                   command=self._copy_screenshot,
-                                   state="disabled")
-        self.btn_copy.pack(side="left", padx=(8, 0))
-        self.btn_window = ttk.Button(actions, text="Режим окна",
-                                     command=self.toggle_window_mode,
-                                     state="disabled")
-        self.btn_window.pack(side="left", padx=(8, 0))
-        self.btn_freeze = ttk.Button(actions, text="Заморозить",
-                                     command=self._toggle_freeze,
-                                     state="disabled")
-        self.btn_freeze.pack(side="left", padx=(8, 0))
-        self.btn_apply = ttk.Button(service, text="Применить",
-                                    command=self.apply_settings)
+        self.note = label(settings, color="#855110", size=9)
+        self.note.configure(wraplength=480)
+
+        footer = tk.Frame(self.root, bg=PANEL_BG)
+        footer.pack(fill="x", padx=23, pady=(0, 10))
+        self.btn_apply = button(footer, "Переподключить", self.restart_receiver, "Quiet.Pad.TButton")
         self.btn_apply.pack(side="left")
-        self.var_autostart = tk.BooleanVar(value=autostart_enabled())
-        ttk.Checkbutton(service, text="Автозапуск с Windows",
-                        variable=self.var_autostart,
-                        command=self._toggle_autostart).pack(side="left",
-                                                             padx=(14, 0))
-        ttk.Button(service, text="Журнал",
-                   command=self._toggle_log_window).pack(side="left", padx=8)
-        ttk.Button(service, text="Выход",
-                   command=self.quit).pack(side="right")
+        button(footer, "Журнал", self._toggle_log_window, "Quiet.Pad.TButton").pack(side="left", padx=5)
+        self.var_autostart = tk.BooleanVar(self.root, value=autostart_enabled())
+        ttk.Checkbutton(footer, text="Автозапуск", variable=self.var_autostart,
+                        command=self._toggle_autostart, style="Footer.TCheckbutton"
+                        ).pack(side="right")
 
-    def _sync_widgets(self) -> None:
+    def _toggle_settings(self) -> None:
+        if self.settings_body.winfo_manager():
+            self.settings_body.pack_forget()
+            self.btn_settings.configure(text="Настройки трансляции  ▾")
+        else:
+            self.settings_body.pack(fill="x", padx=6, pady=(8, 3), before=self.note
+                                    if self.note.winfo_manager() else None)
+            self.btn_settings.configure(text="Настройки трансляции  ▴")
+
+    def _sync_widgets(self, settings: dict | None = None) -> None:
         # Программная установка значений не должна запускать авто-применение.
         self._loading_settings = True
         try:
-            s = self.settings
+            s = self.settings if settings is None else settings
             self.cb_res.current(max(0, min(s["resolution"], len(RESOLUTIONS) - 1)))
             self.cb_fps.set(str(s["fps"]) if str(s["fps"]) in FPS_CHOICES else "60")
-            self.cb_mode.current(1 if s["mode"] == "usb" else 0)
+            self.mode.set(s["mode"])
             self.cb_monitor.current(max(0, min(int(s["monitor"]),
                                                len(self.monitor_options) - 1)))
             audio_id = str(s.get("audio_device", ""))
@@ -1304,19 +1386,12 @@ class MirrorPad:
         self._update_note()
 
     def _on_setting_changed(self, _event=None) -> None:
-        """Изменение виджета пользователем: подсказки + мгновенное применение."""
-        self._update_note()
-        self._on_setting_change()
-
-    def _on_setting_change(self) -> None:
-        """Сохранить settings.json и применить изменение сразу (без кнопки)."""
-        if self._loading_settings:
-            return
-        self.apply_settings()
+        if not self._loading_settings:
+            self.apply_settings()
 
     def _collect_widgets(self) -> dict:
         return {
-            "mode": "usb" if self.cb_mode.current() == 1 else "airplay",
+            "mode": self.mode.get(),
             "resolution": self.cb_res.current(),
             "fps": int(self.cb_fps.get()),
             "h265": self.var_h265.get(),
@@ -1330,22 +1405,91 @@ class MirrorPad:
         }
 
     def _update_note(self) -> None:
-        s = self._collect_widgets()
-        _, width, height = RESOLUTIONS[s["resolution"]]
-        text = ""
-        if width * height > 1920 * 1080 and not s["h265"]:
-            text = "Больше 1080p лучше работает с включённым H.265."
-        elif s["mode"] == "usb":
-            text = ("USB-режим требует Developer Mode на iPad и установленного "
-                    "pymobiledevice3 в папке usb-venv. Developer Mode нельзя "
-                    "включить, пока на iPad установлен код-пароль.")
-        elif s["fps"] >= 120:
-            text = "120 кадров/с поддерживают только iPad Pro — остальные отдадут 60."
+        mode = self.mode.get()
+        for frame in (self.res_field, self.fps_field, self.monitor_field, self.audio_field):
+            frame.grid_forget()
+        fields = {
+            "airplay": (self.res_field, self.fps_field, self.monitor_field, self.audio_field),
+            "android": (self.fps_field, self.monitor_field),
+            "usb": (),
+        }
+        available_fields = fields[mode]
+        if available_fields:
+            self.fields_grid.pack(fill="x", before=self.check_row)
+        else:
+            self.fields_grid.pack_forget()
+        for index, frame in enumerate(available_fields):
+            frame.grid(row=index // 2, column=index % 2, sticky="ew", pady=(0, 7),
+                       padx=(0, 6) if index % 2 == 0 else (6, 0))
+        for index, option in enumerate(self.options):
+            if index < {"usb": 1, "android": 3, "airplay": 5}[mode]:
+                option.grid()
+            else:
+                option.grid_remove()
+        if mode == "airplay":
+            self.presets_row.pack(fill="x", pady=(6, 0))
+        else:
+            self.presets_row.pack_forget()
+        if mode == "android":
+            self.android_device_row.pack(fill="x", pady=(0, 12), before=self.btn_show.master)
+        else:
+            self.android_device_row.pack_forget()
+        for widget in self.native_actions:
+            if mode == "usb":
+                widget.grid_remove()
+            else:
+                widget.grid()
+        self._set_note("")
+        self._update_hint()
+
+    def _set_note(self, text: str) -> None:
         self.note.configure(text=text)
+        if text:
+            self.note.pack(fill="x", padx=6, pady=(5, 4))
+        else:
+            self.note.pack_forget()
+
+    def _update_hint(self) -> None:
+        mode = self.mode.get()
+        if mode == "android" and self.android_size and self.video_hwnd is not None:
+            device = self.android_devices.get(self._selected_android_serial())
+            width, height = self.android_size
+            name = device.model if device and device.model else "Android"
+            text = f"{name}  ·  {width} × {height}"
+        elif mode == "android" and self.video_hwnd is not None:
+            text = "Телефон подключён по USB."
+        elif mode == "android":
+            if "USB-отладку" in self.status.cget("text"):
+                text = "Разблокируйте телефон и нажмите «Разрешить»."
+            else:
+                text = "Подключите телефон кабелем и разрешите USB-отладку."
+        elif mode == "usb":
+            text = ("Просмотр в Chrome или Edge · F11 — полный экран."
+                    if self.usb_ready else
+                    "Подключите и разблокируйте устройство. При запросе нажмите «Доверять».")
+        elif self.video_hwnd is not None:
+            text = "Ctrl+Alt+W — размер окна. Ctrl+Alt+P — заморозить кадр."
+        else:
+            text = f"В меню «Повтор экрана» выберите «{socket.gethostname()}»."
+        self.hint.configure(text=text)
+
+    def _save_settings(self) -> None:
+        try:
+            save_json(SETTINGS_FILE, self.settings)
+        except OSError as exc:
+            self._set_note(f"Настройки не сохранены: {exc}")
+            self._log_event(f"Ошибка записи настроек: {exc}")
 
     def _set_status(self, text: str, color: str) -> None:
-        self.status.configure(text=text)
-        self.dot.itemconfigure(self.dot_id, fill=color)
+        foreground, tint = {
+            "#dc2626": ("#B12431", "#FCE9EC"),
+            "#16a34a": ("#16724A", "#E1F5EC"),
+            "#f59e0b": ("#A85E08", "#FFF2DC"),
+        }.get(color, (color, "#E4ECFC"))
+        self.status.configure(text=text[:1].upper() + text[1:])
+        self.dot.itemconfigure(self.dot_halo, fill=tint)
+        self.dot.itemconfigure(self.dot_id, fill=foreground)
+        self._update_hint()
 
     def _toggle_autostart(self) -> None:
         enable = self.var_autostart.get()
@@ -1371,7 +1515,7 @@ class MirrorPad:
             width, height, pixels = _capture_window(self.video_hwnd)
             directory = BASE / "screenshots"
             directory.mkdir(parents=True, exist_ok=True)
-            name = f"ipad-{time.strftime('%Y%m%d-%H%M%S')}.png"
+            name = f"mirrorpad-{time.strftime('%Y%m%d-%H%M%S')}.png"
             _save_png(directory / name, width, height, pixels)
         except (OSError, ValueError) as exc:
             self._set_status(f"снимок не сохранён: {exc}", "#dc2626")
@@ -1411,33 +1555,42 @@ class MirrorPad:
         if not user32.GetWindowRect(self.video_hwnd, ctypes.byref(rect)):
             self._set_status("не удалось получить размеры окна", "#dc2626")
             return
+        window = None
         try:
+            width, height, pixels = _capture_window(self.video_hwnd)
+            rgb = bytearray(width * height * 3)
+            rgb[0::3] = pixels[2::4]
+            rgb[1::3] = pixels[1::4]
+            rgb[2::3] = pixels[0::4]
+            ppm = f"P6\n{width} {height}\n255\n".encode() + rgb
+            image = tk.PhotoImage(master=self.root, data=ppm, format="PPM")
             window = tk.Toplevel(self.root)
-            self._freeze_window = window
             window.overrideredirect(True)
             window.attributes("-topmost", True)
-            window.configure(bg="black")
-            window.geometry(f"{rect.right - rect.left}x{rect.bottom - rect.top}"
-                            f"+{rect.left}+{rect.top}")
-            label = tk.Label(window, text="Экран на паузе — Ctrl+Alt+P или клик — продолжить",
-                             bg="black", fg="white", font=("Segoe UI", 14))
-            label.place(relx=0.5, rely=0.5, anchor="center")
+            label = tk.Label(window, image=image, bg="black", bd=0, highlightthickness=0)
+            label.pack(fill="both", expand=True)
             window.bind("<Button-1>", lambda _event: self._unfreeze())
-            label.bind("<Button-1>", lambda _event: self._unfreeze())
-            self._freeze_rect = (rect.left, rect.top, rect.right - rect.left,
-                                 rect.bottom - rect.top)
+            window.update_idletasks()
+            overlay = user32.GetAncestor(window.winfo_id(), GA_ROOT)
+            if not user32.SetWindowPos(overlay, HWND_TOPMOST, rect.left, rect.top,
+                                       width, height, SWP_SHOWWINDOW):
+                raise OSError("не удалось разместить окно заморозки")
+            self._freeze_window = window
+            self._freeze_image = image
+            self._freeze_rect = (rect.left, rect.top, width, height)
             self.frozen = True
             self.btn_freeze.configure(text="Продолжить")
             self._log_event("Заморозка вкл")
-        except tk.TclError as exc:
-            self._freeze_window = None
-            self._freeze_rect = None
+        except (OSError, tk.TclError) as exc:
+            if window is not None:
+                window.destroy()
             self._set_status(f"заморозка не включена: {exc}", "#dc2626")
 
     def _unfreeze(self) -> None:
         window = self._freeze_window
         self._freeze_window = None
         self._freeze_rect = None
+        self._freeze_image = None
         self.frozen = False
         self.btn_freeze.configure(text="Заморозить")
         if window is not None and window.winfo_exists():
@@ -1600,119 +1753,76 @@ class MirrorPad:
     # ---------- запуск / остановка ----------
 
     def _start(self) -> None:
+        self._start_callback = None
+        self._restarting = False
+        if self._closing:
+            return
         try:
-            self.video_hwnd = None
-            self.display_done = False
-            if self.settings["mode"] == "usb":
+            mode = self.settings["mode"]
+            if mode == "usb":
                 self._start_usb()
+            elif mode == "android":
+                self._start_android()
             else:
                 self._start_airplay()
-        finally:
-            self._restarting = False
+        except OSError as exc:
+            self._report_start_error(exc)
+
+    def _report_start_error(self, error: Exception) -> None:
+        self._set_status("не удалось запустить трансляцию", "#dc2626")
+        self._set_note(str(error))
+        self._log_event(f"Ошибка запуска: {error}")
 
     def _start_airplay(self) -> None:
-        if not ENGINE_EXE.exists():
-            self._set_status("приёмник не найден", "#dc2626")
-            messagebox.showerror(APP_TITLE,
-                                 f"Не найден файл приёмника:\n{ENGINE_EXE}\n\n"
-                                 "Папка engine должна лежать рядом с MirrorPad.")
-            return
+        if not ENGINE_EXE.is_file():
+            raise FileNotFoundError(f"Не найден приёмник AirPlay: {ENGINE_EXE}")
         self._apply_audio_device(str(self.settings.get("audio_device", "")))
         write_arguments(self.settings)
-        if not engine_main_alive():
-            subprocess.Popen([str(ENGINE_EXE)], cwd=str(ENGINE_DIR),
-                             creationflags=CREATE_NO_WINDOW, close_fds=True)
-            self._log_event("Airplay-приёмник запущен")
+        self.engine = ManagedProcess(
+            [str(ENGINE_EXE)], cwd=ENGINE_DIR, creationflags=CREATE_NO_WINDOW)
+        self.engine_started = time.monotonic()
+        self._log_event("Приёмник AirPlay запущен")
+        if not self.engine_failures:
             self._set_status("запуск приёмника…", "#f59e0b")
-        else:
-            self._set_status("ожидание iPad…", "#f59e0b")
 
     def _start_usb(self) -> None:
-        if not USB_PYTHON.exists():
-            self._set_status("USB-режим недоступен", "#dc2626")
-            self.note.configure(
-                text="Для USB-режима нужен pymobiledevice3: "
-                     f"положите окружение в {USB_PYTHON.parent.parent}.")
-            return
+        python = usb_python()
+        if not python.is_file():
+            raise FileNotFoundError(f"Не найден Python для USB: {python}")
         if not chrome_path():
-            self._set_status("не найден браузер", "#dc2626")
-            self.note.configure(text="Для USB-режима нужен Chrome или Edge.")
-            return
-        # На iPadOS 17+ без смонтированного DDI serve-web падает с ошибкой
-        # «does not offer the com.apple.coredisplay.displayservice service».
-        # Монтируем образ в фоне (первая попытка часто обрывает туннель —
-        # при провале делаем один повтор), UI не блокируем.
-        # Новый поколения: отложенные колбэки старого worker'а отбрасываются.
-        self._usb_gen += 1
-        self._usb_mounting = True
-        self._set_status("монтирую Developer Disk Image…", "#f59e0b")
-        threading.Thread(target=self._mount_ddi_worker, daemon=True).start()
+            raise FileNotFoundError("Для просмотра USB-потока нужен Chrome или Edge.")
+        self.usb_mount_attempts = 0
+        self.usb_retry_at = 0.0
+        self._launch_ddi_mount()
 
-    def _mount_ddi_worker(self) -> None:
-        """Фоновый поток: auto-mount DDI, при провале — один повтор."""
-        gen = self._usb_gen
-        result = None
-        for attempt in (1, 2):
-            try:
-                result = subprocess.run(
-                    [str(USB_PYTHON), "-m", "pymobiledevice3",
-                     "mounter", "auto-mount"],
-                    cwd=str(BASE), capture_output=True, timeout=180,
-                    creationflags=CREATE_NO_WINDOW)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                self.root.after(0, lambda g=gen, e=exc: self._ddi_failed(g, str(e)))
-                return
-            if result.returncode == 0:
-                # Образ мог быть смонтирован ранее — auto-mount тогда
-                # отрабатывает быстро с кодом 0, это не ошибка.
-                self.root.after(0, lambda g=gen: self._finish_ddi_mount(g))
-                return
-            if attempt == 1:
-                time.sleep(2.0)
-        output = ((result.stdout or b"") + (result.stderr or b"")).decode(
-            "utf-8", errors="replace")
-        lines = [line.strip() for line in output.splitlines() if line.strip()]
-        error = lines[-1] if lines else "pymobiledevice3 mounter auto-mount"
-        self.root.after(0, lambda g=gen: self._ddi_failed(g, error))
-
-    def _finish_ddi_mount(self, gen: int) -> None:
-        """Успех монтирования в UI-потоке; устаревший worker — тихо выходим."""
-        if gen != self._usb_gen:
-            return
-        self._launch_usb_stream()
-
-    def _ddi_failed(self, gen: int, error: str) -> None:
-        """Провал монтирования в UI-потоке; устаревший worker — тихо выходим."""
-        if gen != self._usb_gen:
-            return
-        self._usb_mounting = False
-        self._set_status("не удалось примонтировать Developer Disk Image",
-                         "#dc2626")
-        self.note.configure(text=error[:400])
-        self._log_event(f"Монтирование DDI не удалось: {error}")
+    def _launch_ddi_mount(self) -> None:
+        self.usb_mount_attempts += 1
+        self._set_status("монтирование Developer Disk Image…", "#f59e0b")
+        with self.usb_log.open("w", encoding="utf-8") as log:
+            self.usb_mount = ManagedProcess(
+                [str(usb_python()), "-m", "pymobiledevice3", "mounter", "auto-mount"],
+                cwd=BASE, stdout=log, stderr=subprocess.STDOUT,
+                creationflags=CREATE_NO_WINDOW)
+        self.usb_deadline = time.monotonic() + USB_MOUNT_TIMEOUT
 
     def _launch_usb_stream(self) -> None:
-        """Запуск serve-web после успешного монтирования DDI (вызывается в UI-потоке)."""
-        if self.usb_proc is not None and self.usb_proc.poll() is None:
-            return  # поток уже жив — второй Popen не нужен
-        self._usb_mounting = False
         self._patch_usb_viewer()
+        self.usb_port = loopback_port()
+        self.usb_ready = False
         self._set_status("запуск USB-потока…", "#f59e0b")
-        log = open(self.usb_log, "w", encoding="utf-8", errors="replace")
-        self.usb_proc = subprocess.Popen(
-            [str(USB_PYTHON), "-m", "pymobiledevice3", "--reconnect",
-             "developer", "core-device", "display", "serve-web",
-             "--http-port", str(USB_PORT)],
-            cwd=str(BASE), creationflags=CREATE_NO_WINDOW,
-            stdout=log, stderr=subprocess.STDOUT)
-        self._log_event("USB-поток запущен")
-        self.session_start = time.monotonic()
-        self.root.after(2500, self._open_usb_view)
+        with self.usb_log.open("a", encoding="utf-8") as log:
+            self.usb_proc = ManagedProcess(
+                [str(usb_python()), "-m", "pymobiledevice3", "--reconnect",
+                 "developer", "core-device", "display", "serve-web",
+                 "--bind", "127.0.0.1", "--http-port", str(self.usb_port)],
+                cwd=BASE, stdout=log, stderr=subprocess.STDOUT,
+                creationflags=CREATE_NO_WINDOW)
+        self.usb_deadline = time.monotonic() + USB_START_TIMEOUT
 
     def _viewer_resource(self, name: str) -> Path:
-        """Путь к ресурсу serve-web от USB_PYTHON — работает в любом окружении."""
-        return (USB_PYTHON.parent.parent / "Lib" / "site-packages"
-                / "pymobiledevice3" / "resources" / "serve_web" / name)
+        python = usb_python()
+        root = python.parent if python == USB_PYTHON else python.parent.parent
+        return root / "Lib" / "site-packages" / "pymobiledevice3" / "resources" / "serve_web" / name
 
     def _patch_usb_viewer(self) -> None:
         """Пропатчить ресурсы serve-web в usb-venv под MirrorPad.
@@ -1753,7 +1863,7 @@ class MirrorPad:
             changed = True
         if changed:
             try:
-                path.write_text(text, encoding="utf-8")
+                write_atomic(path, text)
                 self._log_event("viewer.css пропатчен (углы + чистый вид)")
             except OSError as exc:
                 self._log_event(f"Патч viewer.css не записан: {exc}")
@@ -1779,84 +1889,231 @@ class MirrorPad:
             return
         text = text.replace(_JS_ANCHOR, _JS_APPEND + "\n" + _JS_ANCHOR, 1)
         try:
-            path.write_text(text, encoding="utf-8")
+            write_atomic(path, text)
             self._log_event("viewer.js пропатчен (чистый вид + запись экрана)")
         except OSError as exc:
             self._log_event(f"Патч viewer.js не записан: {exc}")
 
-    def _open_usb_view(self) -> None:
-        if self.usb_proc is None or self.usb_proc.poll() is not None:
-            self._set_status("USB-поток не запустился", "#dc2626")
-            self.note.configure(text=self._usb_error())
-            return
-        self.usb_browser = subprocess.Popen(
-            [chrome_path(), f"--app=http://127.0.0.1:{USB_PORT}/",
-             "--start-fullscreen", "--new-window"])
-        self._set_status("USB-поток запущен", "#16a34a")
-
-    def _usb_error(self) -> str:
+    def _usb_http_ready(self) -> bool:
+        connection = http.client.HTTPConnection("127.0.0.1", self.usb_port, timeout=0.15)
         try:
-            text = self.usb_log.read_text(encoding="utf-8", errors="replace")
+            connection.request("GET", "/")
+            return connection.getresponse().status == 200
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            connection.close()
+
+    def _open_usb_view(self) -> None:
+        if not self.usb_ready or self.usb_proc is None or self.usb_proc.poll() is not None:
+            return
+        if self.usb_browser and self.usb_browser.poll() is None:
+            hwnd = find_video_window(self.usb_browser.pid)
+            if hwnd:
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetForegroundWindow(hwnd)
+            return
+        self._clear_process("usb_browser")
+        browser = chrome_path()
+        if not browser:
+            raise FileNotFoundError("Для просмотра USB-потока нужен Chrome или Edge.")
+        profile = Path(os.environ.get("LOCALAPPDATA", str(BASE))) / "MirrorPad" / "USBViewer"
+        args = [browser, f"--app=http://127.0.0.1:{self.usb_port}/",
+                f"--user-data-dir={profile}", "--no-first-run", "--new-window"]
+        if self.settings["fullscreen"]:
+            args.append("--start-fullscreen")
+        self.usb_browser = ManagedProcess(args, cwd=Path(browser).parent)
+
+    def _log_tail(self, path: Path, default: str) -> str:
+        try:
+            with path.open("rb") as handle:
+                handle.seek(max(0, path.stat().st_size - 8192))
+                lines = handle.read().decode("utf-8", errors="replace").splitlines()
         except OSError:
-            return "USB-поток завершился. Подробности в usb-mode.log."
-        lines = [ln for ln in text.splitlines() if "ERROR" in ln or "Error" in ln]
-        return (lines[-1][:400] if lines else
-                "USB-поток завершился. Подробности в usb-mode.log.")
+            return default
+        errors = [line for line in lines if "error" in line.lower()]
+        return (errors or [line for line in lines if line.strip()] or [default])[-1][:350]
+
+    def _clear_process(self, name: str) -> None:
+        if name == "usb_browser" and self.usb_view_hwnd:
+            self._unbrand_window(self.usb_view_hwnd)
+            self.usb_view_hwnd = None
+        process = getattr(self, name)
+        if process is not None:
+            process.close()
+            setattr(self, name, None)
 
     def _stop_all(self) -> None:
         self._unfreeze()
         self._duck_off()
-        stop_engine()
-        # Новое поколение: отложенные колбэки старого DDI-worker'а отбрасываются,
-        # иначе его root.after мог запустить serve-web поверх нового цикла.
-        self._usb_gen += 1
-        self._usb_mounting = False
-        if self.usb_proc and self.usb_proc.poll() is None:
-            kill([self.usb_proc.pid] + [p for p, _ in processes_from(USB_PYTHON.parent.parent)])
-        if self.usb_browser and self.usb_browser.poll() is None:
-            self.usb_browser.terminate()
-        self.usb_proc = None
-        self.usb_browser = None
+        self._unbrand_window(self.video_hwnd)
+        for name in ("engine", "usb_browser", "usb_proc", "usb_mount", "android",
+                     "adb_query", "adb_server"):
+            self._clear_process(name)
+        if self.adb_output is not None:
+            self.adb_output.close()
+            self.adb_output = None
+        self.usb_ready = False
+        self.usb_retry_at = 0.0
+        self.adb_ready = False
+        self.android_failed = False
+        self.android_devices = {}
+        self.android_choices = ()
+        self.android_size = None
+        self.cb_android.configure(values=(), state="disabled")
+        self.cb_android.set("Ожидание телефона")
         self._set_sleep_allowed(False)
 
+    def _start_android(self) -> None:
+        if not SCRCPY_EXE.is_file() or not ADB_EXE.is_file():
+            raise FileNotFoundError(f"Не найдены scrcpy и ADB: {ANDROID_DIR}")
+        self.adb_port = loopback_port()
+        self.adb_env = {
+            **os.environ,
+            "ADB": str(ADB_EXE),
+            "ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{self.adb_port}",
+            "ADB_MDNS_AUTO_CONNECT": "0",
+            "SCRCPY_SERVER_PATH": str(ANDROID_DIR / "scrcpy-server"),
+        }
+        if ICON_PNG.is_file():
+            self.adb_env["SCRCPY_ICON_PATH"] = str(ICON_PNG)
+        self.adb_ready = False
+        with self.android_log.open("w", encoding="utf-8") as log:
+            self.adb_server = ManagedProcess(
+                [str(ADB_EXE), "-L", f"tcp:{self.adb_port}", "server", "nodaemon"],
+                env=self.adb_env, cwd=ANDROID_DIR, stdout=log,
+                stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW)
+        self.adb_deadline = time.monotonic() + 8.0
+        self._set_status("запуск подключения Android…", "#f59e0b")
+
+    def _query_android_devices(self) -> None:
+        with tempfile.TemporaryFile() as output:
+            query = ManagedProcess(
+                [str(ADB_EXE), "devices", "-l"], env=self.adb_env, cwd=ANDROID_DIR,
+                stdout=output, stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW)
+            try:
+                self.adb_output = os.fdopen(os.dup(output.fileno()), "rb")
+            except OSError:
+                query.close()
+                raise
+        self.adb_query = query
+        self.adb_deadline = time.monotonic() + 5.0
+
+    def _select_android(self, _event=None) -> None:
+        self.android_selected = self._selected_android_serial()
+        self.android_failed = False
+        self._clear_process("android")
+        self._update_video(None)
+
+    def _selected_android_serial(self) -> str:
+        index = self.cb_android.current()
+        return self.android_choices[index] if 0 <= index < len(self.android_choices) else ""
+
+    def _android_connected(self, serial: str) -> bool:
+        device = self.android_devices.get(serial)
+        return device is not None and device.state == "device"
+
+    def _launch_android(self, serial: str) -> None:
+        args = [str(SCRCPY_EXE), "--serial", serial, "--no-control",
+                "--window-title", self.android_title,
+                "--video-codec", "h265" if self.settings["h265"] else "h264",
+                "--max-fps", str(self.settings["fps"])]
+        if not self.settings["audio"]:
+            args.append("--no-audio")
+        self.android_size = None
+        self._next_android_size_check = 0.0
+        with self.android_log.open("a", encoding="utf-8") as log:
+            log.seek(0, os.SEEK_END)
+            self._android_log_offset = log.tell()
+            self.android = ManagedProcess(
+                args, env=self.adb_env, cwd=ANDROID_DIR, stdout=log,
+                stderr=subprocess.STDOUT, creationflags=CREATE_NO_WINDOW)
+        self.android_deadline = time.monotonic() + 15.0
+        self._set_status("запуск экрана Android…", "#f59e0b")
+
+    def _apply_android_devices(self, devices: dict[str, AndroidDevice]) -> None:
+        if devices != self.android_devices:
+            selected = self._selected_android_serial() or self.android_selected
+            self.android_devices = devices
+            self.android_failed = False
+            self.android_choices = tuple(devices)
+            models = [device.model or "Android" for device in devices.values()]
+            names = [
+                f"{model} · {serial[-6:]}" if models.count(model) > 1 else model
+                for serial, model in zip(devices, models)
+            ]
+            self.cb_android.configure(values=names, state="readonly" if devices else "disabled")
+            if selected in devices:
+                self.cb_android.current(self.android_choices.index(selected))
+            else:
+                self.cb_android.set("Выберите телефон" if devices else "Ожидание телефона")
+            self._set_note("")
+        selected = self._selected_android_serial()
+        if not selected and len(devices) == 1:
+            selected = next(iter(devices))
+            self.cb_android.current(0)
+        if self._android_connected(selected):
+            if self.android is None and not self.android_failed:
+                self._launch_android(selected)
+            return
+        self._clear_process("android")
+        self._update_video(None)
+        if not devices:
+            text = "подключите Android-телефон по USB"
+        elif not selected:
+            text = "выберите телефон"
+        elif devices[selected].state in ("unauthorized", "authorizing"):
+            text = "подтвердите USB-отладку на телефоне"
+        else:
+            text = "устройство недоступно — переподключите кабель"
+        self._set_status(text, "#f59e0b")
+
+    def _read_android_size(self, now: float) -> None:
+        if now < self._next_android_size_check:
+            return
+        self._next_android_size_check = now + 1.0
+        try:
+            with self.android_log.open("rb") as log:
+                end = log.seek(0, os.SEEK_END)
+                log.seek(max(self._android_log_offset, end - 8192))
+                sizes = re.findall(rb"Texture: (\d{1,5})x(\d{1,5})", log.read())
+        except OSError:
+            return
+        if sizes:
+            width, height = map(int, sizes[-1])
+            if width and height:
+                self.android_size = width, height
+
     def apply_settings(self) -> None:
-        new = self._collect_widgets()
+        self._apply_settings(self._collect_widgets())
+
+    def _apply_settings(self, new: dict) -> None:
         old = self.settings
         self.settings = new
-        save_settings(new)
         self._update_note()
         self._sync_window_button()
-        if self.engine_failures >= RESPAWN_MAX_ATTEMPTS:
-            # «Применить» всегда оживляет приёмник после 5 неудачных попыток,
-            # даже если настройки не менялись.
-            self.engine_failures = 0
-            self.respawn_at = 0.0
+        self._save_settings()
+        mode = new["mode"]
+        if new == old and not self._restarting:
+            if ((mode == "airplay" and self.engine is None)
+                    or (mode == "usb" and not any((self.usb_proc, self.usb_mount, self.usb_retry_at)))
+                    or (mode == "android" and (self.adb_server is None or self.android_failed))):
+                self._restart()
+            return
+        stream_keys = {
+            "airplay": {"resolution", "fps", "h265", "audio", "low_latency"},
+            "usb": set(),
+            "android": {"fps", "h265", "audio"},
+        }
+        if new["mode"] != old["mode"] or any(new[k] != old[k] for k in stream_keys[mode]):
             self._restart()
             return
-        if new == old:
-            # «Применить» без изменений: повторяем запуск USB-потока, если он
-            # не жив и монтирование DDI не идёт (README обещает повтор после
-            # ошибки монтирования). Режим уже usb, настройки не меняются —
-            # каскада с авто-применением нет.
-            if (self.settings["mode"] == "usb" and self.usb_proc is None
-                    and not self._usb_mounting):
-                self._start_usb()
-            return
-        # audio_device — не стрим-ключ приёмника: применяется live через
-        # IPolicyConfig без рестарта.
-        stream_keys = set(new) - {"fullscreen", "monitor", "ducking",
-                                  "audio_device"}
-        if any(new[k] != old[k] for k in stream_keys):
-            self._restart()
-        else:
-            if new["audio_device"] != old["audio_device"]:
-                self._apply_audio_device(new["audio_device"])
-            if ((new["fullscreen"] != old["fullscreen"]
-                 or new["monitor"] != old["monitor"])
-                    and self.video_hwnd and user32.IsWindow(self.video_hwnd)):
+        if mode == "airplay" and new["audio_device"] != old["audio_device"]:
+            self._apply_audio_device(new["audio_device"])
+        if self.video_hwnd and user32.IsWindow(self.video_hwnd):
+            if (new["fullscreen"], new["monitor"]) != (old["fullscreen"], old["monitor"]):
                 self._apply_fullscreen_live(new)
-            if (new["ducking"] != old["ducking"] and self.display_done
-                    and self.video_hwnd and user32.IsWindow(self.video_hwnd)):
+            if new["ducking"] != old["ducking"]:
                 if new["ducking"]:
                     self._duck_on()
                 else:
@@ -1867,122 +2124,104 @@ class MirrorPad:
         if (self.video_hwnd is None
                 or not user32.IsWindow(self.video_hwnd)):
             return
-        set_fullscreen(self.video_hwnd, settings["fullscreen"],
-                       settings["monitor"])
+        self._place_video(self.video_hwnd)
         user32.SetForegroundWindow(self.video_hwnd)
         self.display_done = True
-        if not self.panel_hidden:
+        if settings["fullscreen"]:
             self._hide_panel()
+        else:
+            self._restore_panel()
 
     def _restart(self) -> None:
+        if self._start_callback is not None:
+            self.root.after_cancel(self._start_callback)
         self._restarting = True
-        self.video_hwnd = None
-        self.display_done = False
-        self.session_start = None
+        self._stop_all()
+        self._update_video(None)
         self.engine_failures = 0
         self.respawn_at = 0.0
-        self._engine_seen_alive = False
         self._engine_dead_logged = False
-        self._restore_panel()
-        self.btn_show.configure(state="disabled")
-        self.btn_screenshot.configure(state="disabled")
-        self.btn_copy.configure(state="disabled")
-        self.btn_freeze.configure(state="disabled")
         self._set_status("перезапуск…", "#f59e0b")
-        self._stop_all()
-        self.root.after(900, self._start)
+        self._start_callback = self.root.after(900, self._start)
 
     def apply_preset(self, name: str) -> None:
-        """Пресет одним кликом: мердж с текущими настройками, mode не трогаем."""
-        preset = PRESETS.get(name)
-        if preset is None:
-            return
-        old = self.settings
-        new = dict(old)
-        new.update(preset)
-        self.settings = new
-        self._sync_widgets()
-        save_settings(new)
-        if self.engine_failures >= RESPAWN_MAX_ATTEMPTS:
-            self.engine_failures = 0
-            self.respawn_at = 0.0
-            self._restart()
-            return
-        stream_keys = set(new) - {"fullscreen", "monitor", "ducking",
-                                  "audio_device"}
-        if any(new[k] != old[k] for k in stream_keys):
-            self._restart()
-        elif ((new["fullscreen"] != old["fullscreen"]
-               or new["monitor"] != old["monitor"])
-              and self.video_hwnd and user32.IsWindow(self.video_hwnd)):
-            self._apply_fullscreen_live(new)
-            self._set_status(f"пресет: {name}", "#16a34a")
-        else:
-            self._set_status(f"пресет: {name}", "#16a34a")
+        if name in PRESETS:
+            new = {**self.settings, **PRESETS[name]}
+            self._sync_widgets(new)
+            self._apply_settings(new)
 
     def _respawn_engine(self) -> None:
-        """Авто-перезапуск приёмника с задержкой и backoff (только airplay)."""
         now = time.monotonic()
-        if self.engine_failures >= RESPAWN_MAX_ATTEMPTS:
-            self._set_status("приёмник не восстанавливается — нажмите «Применить»",
-                             "#dc2626")
-            return
-        if not ENGINE_EXE.exists():
+        if not ENGINE_EXE.is_file():
             self._set_status("приёмник не найден", "#dc2626")
             return
+        if self.engine_failures >= RESPAWN_MAX_ATTEMPTS:
+            self._set_status("приёмник не восстановился", "#dc2626")
+            self._set_note("Нажмите «Переподключить», чтобы попробовать снова.")
+            return
         if now < self.respawn_at:
-            self._set_status("приёмник упал — перезапуск…", "#f59e0b")
             return
         self.engine_failures += 1
-        if self.engine_failures >= RESPAWN_MAX_ATTEMPTS:
-            self._log_event("Приёмник не восстанавливается — нужен ручной рестарт")
-        delay = min(RESPAWN_DELAY * 2 ** (self.engine_failures - 1),
-                    RESPAWN_BACKOFF_CAP)
-        self.respawn_at = now + delay
-        # Сначала запуск (он ставит свой статус), затем жёлтый статус падения,
-        # чтобы он остался видимым на этом тике.
-        self._start_airplay()
-        self._set_status(
-            f"приёмник упал — перезапуск, попытка "
-            f"{self.engine_failures}/{RESPAWN_MAX_ATTEMPTS}", "#f59e0b")
+        self.respawn_at = now + min(
+            RESPAWN_DELAY * 2 ** (self.engine_failures - 1), RESPAWN_BACKOFF_CAP)
+        try:
+            self._start_airplay()
+        except OSError as exc:
+            self._report_start_error(exc)
+        else:
+            self._set_status(
+                f"восстановление приёмника ({self.engine_failures}/{RESPAWN_MAX_ATTEMPTS})",
+                "#f59e0b")
 
     def restart_receiver(self) -> None:
         self._restart()
 
     def show_video(self) -> None:
-        if self.settings["mode"] == "usb":
-            if self.usb_browser and self.usb_browser.poll() is None:
-                return
-            self._open_usb_view()
+        mode = self.settings["mode"]
+        if mode == "usb":
+            try:
+                self._open_usb_view()
+            except OSError as exc:
+                self._report_start_error(exc)
+            return
+        if mode == "android" and self.android is None:
+            serial = self._selected_android_serial()
+            if self._android_connected(serial):
+                try:
+                    self._launch_android(serial)
+                    self.android_failed = False
+                except OSError as exc:
+                    self._report_start_error(exc)
             return
         if self.video_hwnd and user32.IsWindow(self.video_hwnd):
-            set_fullscreen(self.video_hwnd, self.settings["fullscreen"],
-                           self.settings["monitor"])
+            if user32.IsIconic(self.video_hwnd):
+                user32.ShowWindow(self.video_hwnd, SW_RESTORE)
             user32.SetForegroundWindow(self.video_hwnd)
             self.display_done = True
 
     def toggle_window_mode(self) -> None:
         """Переключение полноэкранный ↔ оконный без перезапуска потока."""
         if self.settings["mode"] == "usb":
-            self.note.configure(
-                text="В USB-режиме окно браузера — переключите F11 в нём.")
+            self._set_note("В окне Apple USB полноэкранный режим переключается клавишей F11.")
             return
-        self.settings["fullscreen"] = not self.settings["fullscreen"]
-        self.var_full.set(self.settings["fullscreen"])
-        save_settings(self.settings)
         if self.video_hwnd and user32.IsWindow(self.video_hwnd):
-            set_fullscreen(self.video_hwnd, self.settings["fullscreen"],
-                           self.settings["monitor"])
-            user32.SetForegroundWindow(self.video_hwnd)
-        self.display_done = True
-        if not self.panel_hidden:
-            self._hide_panel()
-        self._sync_window_button()
+            self.var_full.set(not self.settings["fullscreen"])
 
     def _sync_window_button(self) -> None:
-        text = ("Вернуть полный экран" if not self.settings["fullscreen"]
-                else "Режим окна")
+        text = "В окно" if self.var_full.get() else "На весь экран"
         self.btn_window.configure(text=text)
+
+    def _place_video(self, hwnd: int) -> None:
+        aspect = None
+        if self.settings["mode"] == "android":
+            if self.android_size:
+                width, height = self.android_size
+                aspect = width / height
+            else:
+                client = wt.RECT()
+                if user32.GetClientRect(hwnd, ctypes.byref(client)) and client.bottom:
+                    aspect = client.right / client.bottom
+        set_fullscreen(hwnd, self.settings["fullscreen"], self.settings["monitor"], aspect)
 
     # ---------- панель ----------
 
@@ -2000,6 +2239,18 @@ class MirrorPad:
     def _panel_hwnd(self) -> int:
         return user32.GetAncestor(self.root.winfo_id(), GA_ROOT)
 
+    def _brand_window(self, hwnd: int | None) -> None:
+        if hwnd and hwnd not in self._taskbar_failed:
+            try:
+                self._taskbar.apply(hwnd)
+            except OSError as exc:
+                self._taskbar_failed.add(hwnd)
+                self._log_event(f"Группировка на панели задач недоступна: {exc}")
+
+    def _unbrand_window(self, hwnd: int | None) -> None:
+        self._taskbar_failed.discard(hwnd)
+        self._taskbar.remove(hwnd)
+
     def _raise_panel(self) -> None:
         hwnd = self._panel_hwnd()
         user32.SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
@@ -2015,8 +2266,8 @@ class MirrorPad:
             self._raise_panel()
         else:
             if self.video_hwnd and user32.IsWindow(self.video_hwnd):
-                set_fullscreen(self.video_hwnd, self.settings["fullscreen"],
-                           self.settings["monitor"])
+                if self.settings["fullscreen"]:
+                    self._place_video(self.video_hwnd)
                 user32.SetForegroundWindow(self.video_hwnd)
             self._hide_panel()
 
@@ -2064,8 +2315,11 @@ class MirrorPad:
             text = (f"{hours:02d}:{minutes:02d}:{secs:02d}" if hours
                     else f"{minutes:02d}:{secs:02d}")
             self.timer_label.configure(text=text)
+            if not self.timer_label.winfo_manager():
+                self.timer_label.pack(side="right", anchor="n", ipadx=8, ipady=3,
+                                      before=self.status.master)
         else:
-            self.timer_label.configure(text="")
+            self.timer_label.pack_forget()
         self.root.after(1000, self._tick_timer)
 
     def _poll(self) -> None:
@@ -2087,7 +2341,7 @@ class MirrorPad:
         ctrl = user32.GetAsyncKeyState(VK_CONTROL)
         alt = user32.GetAsyncKeyState(VK_MENU)
         key = user32.GetAsyncKeyState(vk)
-        mods = ((ctrl | alt) & 0x8000) or ((ctrl | alt) & 0x0001)
+        mods = (ctrl & 0x8000) and (alt & 0x8000)
         if (key & 0x8000 or key & 0x0001) and mods:
             if not self.hotkey_latch.get(vk):
                 self.hotkey_latch[vk] = True
@@ -2097,135 +2351,220 @@ class MirrorPad:
         return False
 
     def _update(self) -> None:
-        if self.settings["mode"] == "usb":
+        if self._restarting or self._closing:
+            return
+        self._brand_window(self._panel_hwnd())
+        mode = self.settings["mode"]
+        if mode == "usb":
             self._update_usb()
-            return
+        elif mode == "android":
+            self._update_android()
+        else:
+            self._update_airplay()
 
-        if self._restarting:
-            # Окно рестарта (до root.after(900, _start)): статус уже «перезапуск…»,
-            # логику смерти приёмника не обрабатываем.
-            return
-
-        if not engine_main_alive():
-            if self._engine_seen_alive and not self._engine_dead_logged:
-                self._log_event("Приёмник упал")
+    def _update_airplay(self) -> None:
+        if self.engine is None or self.engine.poll() is not None:
+            if self.engine is not None:
+                code = self.engine.poll()
+                self._clear_process("engine")
+                self._log_event(f"Приёмник AirPlay завершился (код {code})")
                 self._engine_dead_logged = True
-            self._engine_seen_alive = False
-            self.video_hwnd = None
-            self.display_done = False
-            self.session_start = None
-            self._unfreeze()
-            self._duck_off()
-            self.btn_show.configure(state="disabled")
-            self.btn_screenshot.configure(state="disabled")
-            self.btn_copy.configure(state="disabled")
-            self.btn_freeze.configure(state="disabled")
-            self._restore_panel()
-            self._set_sleep_allowed(False)
+                self.respawn_at = max(self.respawn_at, time.monotonic() + RESPAWN_DELAY)
+                self._set_status("приёмник остановился — перезапуск…", "#f59e0b")
+            self._update_video(None)
             self._respawn_engine()
             return
+        if time.monotonic() - self.engine_started >= RECEIVER_STABLE_TIME:
+            if self._engine_dead_logged:
+                self._log_event(f"Приёмник восстановлен (попытка {self.engine_failures})")
+                self._engine_dead_logged = False
+            self.engine_failures = 0
+            self.respawn_at = 0.0
+        if not self._update_video(find_video_window(self.engine.pid)):
+            if not self.engine_failures:
+                self._set_status("ожидание подключения AirPlay…", "#f59e0b")
 
-        attempts = self.engine_failures
-        if self._engine_dead_logged:
-            self._log_event(
-                f"Приёмник восстановлен (попытка {max(attempts, 1)})")
-            self._engine_dead_logged = False
-        self._engine_seen_alive = True
-        self.engine_failures = 0
-        self.respawn_at = 0.0
-        prev_hwnd = self.video_hwnd
-        hwnd = find_video_window()
+    def _update_video(self, hwnd: int | None) -> bool:
+        previous = self.video_hwnd
+        if previous != hwnd:
+            self._unbrand_window(previous)
         self.video_hwnd = hwnd
+        for button in (self.btn_show, self.btn_screenshot, self.btn_copy,
+                       self.btn_window, self.btn_freeze):
+            button.configure(state="normal" if hwnd else "disabled")
+        self._set_sleep_allowed(bool(hwnd))
         if hwnd:
-            self._set_sleep_allowed(True)
-            if self.session_start is None:
-                self.session_start = time.monotonic()
-            self._set_status("iPad подключён — идёт трансляция", "#16a34a")
-            self.btn_show.configure(state="normal")
-            self.btn_screenshot.configure(state="normal")
-            self.btn_copy.configure(state="normal")
-            self.btn_window.configure(state="normal")
-            self.btn_freeze.configure(state="normal")
-            if not self.display_done:
+            self._brand_window(hwnd)
+            if hwnd != previous or not self.display_done:
                 self.display_done = True
-                self._log_event("iPad подключён — идёт трансляция")
+                self.session_start = time.monotonic()
+                self._log_event("Началась трансляция")
                 if self.settings["ducking"]:
                     self._duck_on()
-                set_fullscreen(hwnd, self.settings["fullscreen"],
-                               self.settings["monitor"])
+                self._place_video(hwnd)
                 user32.SetForegroundWindow(hwnd)
-                # Тост показываем до iconify: минимизация панели не должна
-                # уводить с экрана owned-окно уведомления.
-                self._show_toast("iPad подключён — идёт трансляция")
+                self._show_toast("Началась трансляция")
                 if self.settings["fullscreen"]:
                     self._hide_panel()
             else:
                 self._update_frozen_window()
-        else:
-            if prev_hwnd:
-                self._log_event("iPad отключён")
-            self._set_sleep_allowed(False)
-            self.display_done = False
-            self.session_start = None
-            self._unfreeze()
-            self._duck_off()
-            self.btn_show.configure(state="disabled")
-            self.btn_screenshot.configure(state="disabled")
-            self.btn_copy.configure(state="disabled")
-            self.btn_window.configure(state="disabled")
-            self.btn_freeze.configure(state="disabled")
-            self._restore_panel()
-            self._set_status("ожидание iPad…", "#f59e0b")
+            self._set_status("идёт трансляция", "#16a34a")
+            return True
+        if previous:
+            self._log_event("Трансляция завершилась")
+            self._show_toast("Трансляция завершилась")
+        self.display_done = False
+        self.session_start = None
+        self._unfreeze()
+        self._duck_off()
+        self._restore_panel()
+        return False
 
     def _update_usb(self) -> None:
-        if self.usb_proc is None or self.usb_proc.poll() is not None:
-            self._set_sleep_allowed(False)
+        now = time.monotonic()
+        if self.usb_retry_at and now >= self.usb_retry_at:
+            self.usb_retry_at = 0.0
+            try:
+                self._launch_ddi_mount()
+            except OSError as exc:
+                self._report_start_error(exc)
+            return
+        if self.usb_mount is not None:
+            code = self.usb_mount.poll()
+            if code is None and now < self.usb_deadline:
+                return
+            self._clear_process("usb_mount")
+            if code == 0:
+                try:
+                    self._launch_usb_stream()
+                except OSError as exc:
+                    self._report_start_error(exc)
+            elif self.usb_mount_attempts == 1:
+                self.usb_retry_at = now + 2.0
+                self._set_status("повтор монтирования Developer Disk Image…", "#f59e0b")
+            else:
+                details = self._log_tail(self.usb_log, "Проверьте Developer Mode и USB-подключение.")
+                if code is None:
+                    details = f"Истекло время монтирования. {details}"
+                self._report_start_error(OSError(details))
+            return
+        if self.usb_proc is None:
+            return
+        if self.usb_proc.poll() is not None or (not self.usb_ready and now >= self.usb_deadline):
+            self._clear_process("usb_proc")
+            self._clear_process("usb_browser")
+            self.usb_ready = False
             self.session_start = None
             self.btn_show.configure(state="disabled")
-            self.btn_screenshot.configure(state="disabled")
-            self.btn_copy.configure(state="disabled")
-            self.btn_freeze.configure(state="disabled")
-            if self.usb_proc is not None:
-                # Статус «завершился» — только если поток реально был запущен и умер;
-                # при usb_proc is None (ещё монтируется DDI и т.п.) не трогаем текущий статус.
-                self._set_status("USB-поток завершился", "#dc2626")
-                self._log_event("USB-поток завершился")
-                self.note.configure(text=self._usb_error())
-                self.usb_proc = None
+            self._set_sleep_allowed(False)
+            self._report_start_error(OSError(self._log_tail(
+                self.usb_log, "USB-поток недоступен. Подробности в usb-mode.log.")))
             return
-        self._set_sleep_allowed(True)
-        self.btn_show.configure(state="normal")
-        self.btn_screenshot.configure(state="disabled")
-        self.btn_copy.configure(state="disabled")
-        self.btn_freeze.configure(state="disabled")
-        if self.usb_browser is None or self.usb_browser.poll() is not None:
-            self._set_status("USB-поток готов — нажмите «Показать окно»", "#f59e0b")
+        if not self.usb_ready:
+            if not self._usb_http_ready():
+                return
+            self.usb_ready = True
+            self._log_event("USB-сервер готов")
+            self.btn_show.configure(state="normal")
+            try:
+                self._open_usb_view()
+            except OSError as exc:
+                self._report_start_error(exc)
+                return
+        active = self.usb_browser is not None and self.usb_browser.poll() is None
+        if active:
+            hwnd = find_video_window(self.usb_browser.pid)
+            if hwnd != self.usb_view_hwnd:
+                self._unbrand_window(self.usb_view_hwnd)
+                self.usb_view_hwnd = hwnd
+            self._brand_window(hwnd)
+        elif self.usb_view_hwnd:
+            self._unbrand_window(self.usb_view_hwnd)
+            self.usb_view_hwnd = None
+        self._set_sleep_allowed(active)
+        self.session_start = (self.session_start or now) if active else None
+        if active:
+            self._set_status("USB-трансляция открыта", "#16a34a")
         else:
-            self._set_status("USB-поток — идёт трансляция", "#16a34a")
+            self._set_status("USB-поток готов — нажмите «Показать окно»", "#f59e0b")
+
+    def _update_android(self) -> None:
+        if self.adb_server is None:
+            return
+        if self.adb_server.poll() is not None:
+            self._stop_all()
+            self._update_video(None)
+            self._report_start_error(OSError(self._log_tail(self.android_log, "ADB завершился.")))
+            return
+        now = time.monotonic()
+        if not self.adb_ready:
+            try:
+                with socket.create_connection(("127.0.0.1", self.adb_port), timeout=0.1):
+                    self.adb_ready = True
+            except OSError:
+                if now >= self.adb_deadline:
+                    self._clear_process("adb_server")
+                    self._report_start_error(OSError("ADB не открыл локальный порт."))
+                return
+        try:
+            if self.adb_query is None:
+                self._query_android_devices()
+            else:
+                code = self.adb_query.poll()
+                if code is not None or now >= self.adb_deadline:
+                    self._clear_process("adb_query")
+                    with self.adb_output as output:
+                        output.seek(0)
+                        devices = android_devices(output.read().decode("utf-8", errors="replace"))
+                    self.adb_output = None
+                    if code == 0:
+                        self._apply_android_devices(devices)
+            if self.android is not None:
+                code = self.android.poll()
+                hwnd = find_video_window(self.android.pid, self.android_title)
+                if code is not None or (not hwnd and now >= self.android_deadline):
+                    self._clear_process("android")
+                    self._update_video(None)
+                    self.android_failed = True
+                    if self._android_connected(self._selected_android_serial()):
+                        self.btn_show.configure(state="normal")
+                    if code == 0:
+                        self._set_status("окно Android закрыто", "#f59e0b")
+                    else:
+                        self._report_start_error(OSError(self._log_tail(
+                            self.android_log, "Окно scrcpy не открылось.")))
+                else:
+                    self._read_android_size(now)
+                    self._update_video(hwnd)
+        except OSError as exc:
+            self.android_failed = True
+            self._report_start_error(exc)
 
     def quit(self) -> None:
+        self._closing = True
+        if self._start_callback is not None:
+            self.root.after_cancel(self._start_callback)
+            self._start_callback = None
         self._log_event("Выход")
         try:
-            self._unfreeze()
-            self._duck_off()
             self._stop_all()
         finally:
+            self._unbrand_window(self._panel_hwnd())
             self.root.destroy()
+            self._taskbar.close()
 
 
 def main() -> None:
     if not acquire_single_instance():
         activate_running_instance()
         sys.exit(0)
+    shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
 
     root = tk.Tk()
-    style = ttk.Style(root)
-    if "vista" in style.theme_names():
-        style.theme_use("vista")
     MirrorPad(root)
     root.mainloop()
 

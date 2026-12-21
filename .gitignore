@@ -5,6 +5,8 @@ usb-venv/
 # Сборка
 build/
 dist/
+android-tools/
+usb-runtime/
 build-venv/
 MirrorPad.spec
 
@@ -14,7 +16,11 @@ __pycache__/
 
 # Логи
 usb-mode.log
+android-mode.log
 mirrorpad-events.log
+
+# Персональные настройки создаются при работе приложения.
+/settings.json
 
 # Скриншоты трансляции (создаются в рантайме)
 screenshots/

@@ -1,9 +1,0 @@
-{
-  "mode": "airplay",
-  "resolution": 2,
-  "fps": 60,
-  "h265": true,
-  "audio": true,
-  "fullscreen": false,
-  "low_latency": true
-}

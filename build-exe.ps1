@@ -1,53 +1,89 @@
-﻿# Сборка MirrorPad.exe (PyInstaller, onedir).
-# Запуск:  powershell -ExecutionPolicy Bypass -File build-exe.ps1
-# Результат: портативная папка dist\MirrorPad (exe + engine + usb-venv + MirrorPad.cmd).
+# Windows x64, Python 3.14 x64. Result: dist\MirrorPad.
+param([ValidatePattern('^MirrorPad(?:-[A-Za-z0-9]+)*$')] [string]$OutputName = 'MirrorPad')
+
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-# 1. Виртуальное окружение для сборки (отдельное от usb-venv).
-if (-not (Test-Path "build-venv\Scripts\python.exe")) {
-    Write-Host "Создаю build-venv…"
-    python -m venv build-venv
+function Invoke-Checked {
+    param([string]$Program, [string[]]$Arguments)
+    & $Program @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Program завершился с кодом $LASTEXITCODE" }
 }
 
-# 2. PyInstaller в build-venv (идемпотентно).
-$pyi = "build-venv\Scripts\pyinstaller.exe"
-if (-not (Test-Path $pyi)) {
-    Write-Host "Ставлю pyinstaller…"
-    & build-venv\Scripts\pip.exe install pyinstaller
-    if ($LASTEXITCODE -ne 0) { throw "pip install pyinstaller завершился с ошибкой" }
-}
-
-# 3. Сборка onedir (оконное приложение, engine не бандлим).
-Write-Host "Собираю MirrorPad…"
-& $pyi --noconfirm --windowed --name MirrorPad --icon mirrorpad.ico --distpath dist --workpath build mirrorpad.pyw
-if ($LASTEXITCODE -ne 0) { throw "pyinstaller завершился с ошибкой" }
-
-# 4. Копирую движок и .cmd-лаунчер рядом с exe (если ещё нет).
-if (-not (Test-Path "dist\MirrorPad\engine")) {
-    Write-Host "Копирую engine… (может занять пару минут)"
-    Copy-Item -Recurse "engine" "dist\MirrorPad\engine"
-}
-Copy-Item -Force "MirrorPad.cmd" "dist\MirrorPad\MirrorPad.cmd"
-Copy-Item -Force "mirrorpad.ico" "dist\MirrorPad\mirrorpad.ico"
-
-# 5. usb-venv рядом с exe (если ещё нет), чтобы USB-режим работал из релиза сразу.
-if (-not (Test-Path "dist\MirrorPad\usb-venv")) {
-    if (Test-Path "usb-venv\Scripts\python.exe") {
-        Write-Host "Копирую usb-venv…"
-        Copy-Item -Recurse "usb-venv" "dist\MirrorPad\usb-venv"
-    } else {
-        Write-Host "Создаю usb-venv…"
-        python -m venv "dist\MirrorPad\usb-venv"
-        # pymobiledevice3==11.75.0 — проверенная версия: совместимость якорей патча вьюера и USB-потока.
-        Write-Host "Ставлю pymobiledevice3 в usb-venv… (пара минут)"
-        & "dist\MirrorPad\usb-venv\Scripts\pip.exe" install pymobiledevice3==11.75.0
-        if ($LASTEXITCODE -ne 0) { throw "pip install pymobiledevice3 завершился с ошибкой" }
+function Get-Archive {
+    param([string]$Url, [string]$Name, [string]$Sha256)
+    $path = Join-Path $cache $Name
+    if ((Test-Path $path) -and (Get-FileHash $path).Hash -ne $Sha256) {
+        Remove-Item -LiteralPath $path
     }
+    if (-not (Test-Path $path)) {
+        Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $path
+    }
+    if ((Get-FileHash $path).Hash -ne $Sha256) {
+        throw "Контрольная сумма архива $Name не совпадает"
+    }
+    return $path
 }
 
-# 6. Итог.
-$size = (Get-ChildItem -Recurse "dist\MirrorPad" | Measure-Object -Property Length -Sum).Sum
-Write-Host ""
-Write-Host "Готово: $(Join-Path $PWD 'dist\MirrorPad\MirrorPad.exe')"
-Write-Host ("Размер папки: {0:N1} МБ" -f ($size / 1MB))
+$cache = Join-Path $PSScriptRoot 'build\downloads'
+New-Item -ItemType Directory -Force $cache | Out-Null
+$buildPython = Join-Path $PSScriptRoot 'build-venv\Scripts\python.exe'
+if (-not (Test-Path $buildPython)) {
+    Invoke-Checked python @('-m', 'venv', 'build-venv')
+}
+Invoke-Checked $buildPython @('-c', "import sys, sysconfig; sys.exit(0 if sys.version_info[:2] == (3, 14) and sysconfig.get_platform() == 'win-amd64' else 'MirrorPad requires Python 3.14 x64 to build')")
+
+$pythonVersion = '3.14.3'
+$pythonArchive = "python-$pythonVersion-embeddable-amd64.zip"
+$pythonZip = Get-Archive "https://www.python.org/ftp/python/$pythonVersion/$pythonArchive" $pythonArchive 'E69D3609130B1C06948620651D0F0AB2183FF978C2B174DDF3D3CAE7FF226B89'
+$scrcpyVersion = '3.3.4'
+$scrcpyArchive = "scrcpy-win64-v$scrcpyVersion.zip"
+$scrcpyZip = Get-Archive "https://github.com/Genymobile/scrcpy/releases/download/v$scrcpyVersion/$scrcpyArchive" $scrcpyArchive 'D8A155B7C180B7CA4CDADD40712B8750B63F3AAB48CB5B8A2A39AC2D0D4C5D38'
+$scrcpyLicense = Get-Archive "https://raw.githubusercontent.com/Genymobile/scrcpy/v$scrcpyVersion/LICENSE" "scrcpy-v$scrcpyVersion-LICENSE" '5E6597827749877CCA06765747BF29ED9205ED5021C6AEC1AD42373711BCDA05'
+
+Invoke-Checked $buildPython @('-m', 'pip', 'install', 'pyinstaller==6.19.0')
+
+$staging = Join-Path $PSScriptRoot 'build\release'
+New-Item -ItemType Directory -Force $staging | Out-Null
+Invoke-Checked $buildPython @('-m', 'PyInstaller', '--noconfirm', '--windowed',
+    '--name', 'MirrorPad', '--icon', (Join-Path $PSScriptRoot 'mirrorpad.ico'), '--distpath', $staging,
+    '--specpath', 'build', '--workpath', 'build\pyinstaller', 'mirrorpad.pyw')
+
+$package = Join-Path $staging 'MirrorPad'
+$runtime = Join-Path $package 'usb-runtime'
+Expand-Archive -LiteralPath $pythonZip -DestinationPath $runtime
+@('python314.zip', '.', 'Lib\site-packages', 'import site') |
+    Set-Content -Encoding Ascii -LiteralPath (Join-Path $runtime 'python314._pth')
+$packages = Join-Path $runtime 'Lib\site-packages'
+Invoke-Checked $buildPython @('-m', 'pip', 'install', '--no-compile', '--target', $packages, 'pymobiledevice3==11.75.0')
+Invoke-Checked (Join-Path $runtime 'python.exe') @('-B', '-m', 'pymobiledevice3', '--help') | Out-Null
+
+Expand-Archive -LiteralPath $scrcpyZip -DestinationPath $package
+Rename-Item -LiteralPath (Join-Path $package "scrcpy-win64-v$scrcpyVersion") -NewName 'android-tools'
+Copy-Item -LiteralPath $scrcpyLicense -Destination (Join-Path $package 'android-tools\LICENSE-scrcpy.txt')
+Invoke-Checked (Join-Path $package 'android-tools\scrcpy.exe') @('--version') | Out-Null
+
+Copy-Item -Recurse 'engine' $package
+Copy-Item 'MirrorPad.cmd', 'mirrorpad.ico', 'mirrorpad.png', 'LICENSE' $package
+
+# Preserve user data from the previous build. Keep the previous package until
+# the new one has passed the runtime checks and has been moved into place.
+$dist = Join-Path $PSScriptRoot 'dist'
+New-Item -ItemType Directory -Force $dist | Out-Null
+$destination = Join-Path $dist $OutputName
+$backup = Join-Path $staging ('previous-' + [guid]::NewGuid().ToString('N'))
+if (Test-Path $destination) {
+    foreach ($name in 'settings.json', 'screenshots', 'mirrorpad-events.log', 'usb-mode.log', 'android-mode.log') {
+        $saved = Join-Path $destination $name
+        if (Test-Path $saved) { Copy-Item -Recurse -LiteralPath $saved -Destination $package }
+    }
+    Move-Item -LiteralPath $destination -Destination $backup
+}
+try {
+    Move-Item -LiteralPath $package -Destination $destination
+} catch {
+    if (Test-Path $backup) { Move-Item -LiteralPath $backup -Destination $destination }
+    throw
+}
+if (Test-Path $backup) { Write-Host "Предыдущая сборка сохранена: $backup" }
+Write-Host "Готово: $(Join-Path $destination 'MirrorPad.exe')"
